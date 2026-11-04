@@ -99,7 +99,7 @@ sequenceDiagram
 
     CI->>S: POST flash the device (binary, api token)
     S->>S: job pending, firmware in storage
-    B->>S: any jobs for me? (WSS command; REST polling today)
+    B->>S: any jobs for me? (WSS command — REST polling today)
     S-->>B: job: firmware #42
     B->>S: give me firmware #42 (HTTPS GET)
     S-->>B: the binary
