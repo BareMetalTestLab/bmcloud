@@ -1,0 +1,120 @@
+# bmcloud roadmap
+
+Only the build order and the readiness criteria live here. How it all works —
+in [ARCHITECTURE.md](ARCHITECTURE.md). No dates: a stage ends when its
+criterion is met, not when a date arrives. The acceptance check for stages 2
+and 4 is the pilot scenario: real tests of an existing device with CAN,
+RS232, RTT and its own WS server.
+
+## Stage map
+
+```mermaid
+flowchart TD
+    p0["Stage 0 — done"] --> p1["1 — Data channel (WSS agent)"]
+    p1 --> p2["2 — Bridges and CI"]
+    p2 --> p3["3 — Runs: logs, artifacts"]
+    p2 --> p4["4 — Hardware stand"]
+    p3 --> p5["5 — Local scenarios"]
+    p4 --> p5
+    p5 --> p6["6 — Later"]
+```
+
+## Stage 0 — what already exists
+
+| Component | State |
+|---|---|
+| Server: auth, api tokens, devices, firmwares, flash_jobs, web UI | works |
+| Firmware v1: connect, state reporting, firmware pickup (REST polling) | works |
+| `streams.rs` in the server | works (REST era) |
+
+## Stage 1 — Data channel (PC agent)
+
+Goal: the server gains the ability to **push commands** to the stand, and
+streams flow both ways. The stand → server leg moves from REST polling to
+WSS (see ARCHITECTURE.md, "Three channels").
+
+- [ ] `GET/WS /device/ws`: one outgoing WSS connection, heartbeat, capabilities
+- [ ] Binary framing with **three payload types right away**:
+      `bytes`, `can_frame`, `event` (events are laid in now, they will be
+      needed at stage 3)
+- [ ] PC agent (Linux, the same logic as the stand firmware): local
+      `ttyUSB`, `socketcan`, TCP — into streams
+- [ ] Leases: acquire / release / timeout / 409 + Retry-After
+- [ ] Compatibility: the old REST endpoints stay alive, firmware v1 works
+
+**Done when:** a remote DUT's UART is visible in real time from a remote
+machine; two simultaneous consumers don't conflict — the second waits for
+the lease.
+
+## Stage 2 — Bridges and CI
+
+Goal: existing tests work with the stand without rewriting (level 2,
+ARCHITECTURE.md, "How CI works with the stand").
+
+- [ ] The `bmcloud` CLI (Rust, same workspace): `lease`, `flash`, `power`,
+      `forward`, `wait`
+- [ ] `forward`: `--uart` (socket://), `--can` (socketcand), `--tcp` (a tunnel
+      to DUT services: the robot's WS, Modbus TCP)
+- [ ] `read-until` on the server (waiting for a pattern next to the buffer)
+- [ ] The agent can run local tools on command (the existing flashing CLI
+      and RTT) — until it has its own SWD
+
+**Done when:** the pilot scenario goes through bmcloud with changes only to
+the port configuration, the CI script and one RTT-reading function — the
+tests and fixtures themselves untouched. Manual runs work without a VPN.
+
+## Stage 3 — Runs: logs, artifacts, history
+
+Goal: a job becomes a run — with a log, a verdict and artifacts.
+
+- [x] A cursor buffer per stream (a network break doesn't ruin the test)
+- [ ] Job artifacts: log, `registers.json`, `coredump.bin`
+      (`GET /jobs/{id}/artifacts`)
+- [ ] Events from the agent: registers on a crash — from the firmware
+      handler or halt-by-SWD
+- [ ] UI: run history, artifacts next to the log
+
+**Done when:** a failed nightly run is diagnosed without walking to the
+stand: log + registers + the cause are visible in the web UI.
+
+## Stage 4 — Hardware stand
+
+Goal: the PC agent is replaced by hardware; the protocol stays the same.
+
+- [ ] Frankenbench: an ESP32-C5 devkit + a CAN module + a relay module
+- [ ] Stand firmware on the same WSS protocol (stage 1 unchanged)
+- [ ] SWD: DUT flashing, RTT, register reading on a crash
+- [ ] Power and 24 V IO replace the pilot's uhubctl and Modbus IO
+- [ ] Ordering a custom board — **after** the API stabilizes on the
+      frankenbench
+
+**Done when:** the pilot moves from the PC agent to the frankenbench without
+test changes.
+
+## Stage 5 — Local and load scenarios
+
+Goal: the generator and the stopwatch live at the pin (ARCHITECTURE.md,
+"Load tests").
+
+- [ ] `stand.scenario(...)`: parameters to the stand, a JSON with the
+      numbers back
+- [ ] The `rs232_load` scenario: N requests at the line limit,
+      p50/max/losses
+
+**Done when:** an RS232 load test with p50/max assertions passes from CI and
+survives WiFi flapping (store-and-forward).
+
+## Stage 6 — later
+
+Multi-device runs (a sensor + a gateway), the pytest plugin (level 3),
+CAN FD via MCP2518, an Ethernet variant of the board, modular expansion
+slots.
+
+## What we deliberately don't do
+
+| We don't do | Why |
+|---|---|
+| Dump decoding (symbols, source lines) | external tools; the platform catches, stores, delivers |
+| An observability platform (logs/metrics from field firmware) | Spotflow/Memfault territory, a different product |
+| A universal modular ecosystem upfront | one SPI slot with an EEPROM ID; modules follow real demand |
+| Our own CAN FD on the first hardware | TWAI can't; MCP2518 when asked |

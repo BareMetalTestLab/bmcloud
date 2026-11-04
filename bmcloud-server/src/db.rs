@@ -92,5 +92,30 @@ fn create_schema(conn: &Connection) -> rusqlite::Result<()> {
         [],
     )?;
 
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS streams (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            device_id INTEGER NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+            peripheral TEXT NOT NULL,
+            baud INTEGER,
+            created_at INTEGER NOT NULL,
+            closed_at INTEGER,
+            next_seq INTEGER NOT NULL DEFAULT 0,
+            out_pending BLOB NOT NULL DEFAULT X''
+        )",
+        [],
+    )?;
+
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS stream_chunks (
+            stream_id INTEGER NOT NULL REFERENCES streams(id) ON DELETE CASCADE,
+            seq INTEGER NOT NULL,
+            data BLOB NOT NULL,
+            created_at INTEGER NOT NULL,
+            PRIMARY KEY (stream_id, seq)
+        )",
+        [],
+    )?;
+
     Ok(())
 }

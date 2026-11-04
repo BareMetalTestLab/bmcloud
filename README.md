@@ -50,3 +50,8 @@ journalctl -u bmcloud -f      # logs
 bmcloud-server/   # axum server (src/), web UI (static/), tests (tests/)
 ansible/          # deployment: playbook + templates (inventory.ini is local-only)
 ```
+
+## License
+
+MIT — see [LICENSE](LICENSE).
+

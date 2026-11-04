@@ -4,6 +4,7 @@ pub mod devices;
 pub mod errors;
 pub mod firmwares;
 pub mod state;
+pub mod streams;
 pub mod users;
 
 use axum::{
@@ -19,6 +20,10 @@ use devices::{
 use firmwares::{
     device_download_firmware, device_next_job, device_report_job, list_jobs,
     upload_firmware_and_create_job,
+};
+
+use streams::{
+    device_stream_in, device_stream_out, stream_close, stream_open, stream_read, stream_write,
 };
 
 use users::{api_token_create, login, logout, me, register};
@@ -42,6 +47,13 @@ pub fn router(state: AppState) -> Router {
         .route("/device/firmware/{id}", get(device_download_firmware))
         .route("/device/job", get(device_next_job))
         .route("/device/job/{id}", post(device_report_job))
+        .route("/devices/{id}/streams", post(stream_open))
+        .route("/streams/{id}", delete(stream_close))
+        .route("/streams/{id}/data", get(stream_read).post(stream_write))
+        .route(
+            "/device/stream/{id}/data",
+            get(device_stream_out).post(device_stream_in),
+        )
         .fallback_service(ServeDir::new(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/static"

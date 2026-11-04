@@ -25,6 +25,9 @@ pub enum AppError {
     InvalidDeviceState,
     InvalidFirmwareName,
     InvalidJobStatus,
+    InvalidPeripheralName,
+    InvalidBaud,
+    StreamBusy,
 }
 
 #[derive(Debug, Serialize)]
@@ -81,6 +84,12 @@ impl IntoResponse for AppError {
             AppError::InvalidJobStatus => (
                 StatusCode::BAD_REQUEST,
                 "invalid job status expected done|failed",
+            ),
+            AppError::InvalidPeripheralName => (StatusCode::BAD_REQUEST, "invalid peripheral name"),
+            AppError::InvalidBaud => (StatusCode::BAD_REQUEST, "invalid baud"),
+            AppError::StreamBusy => (
+                StatusCode::CONFLICT,
+                "stream already open for this peripheral",
             ),
         };
 
