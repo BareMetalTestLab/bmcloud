@@ -33,10 +33,14 @@ Goal: the server gains the ability to **push commands** to the stand, and
 streams flow both ways. The stand → server leg moves from REST polling to
 WSS (see ARCHITECTURE.md, "Three channels").
 
-- [ ] `GET/WS /device/ws`: one outgoing WSS connection, heartbeat, capabilities
+- [x] `GET/WS /device/ws`: one outgoing WSS connection, heartbeat, capabilities
 - [ ] Binary framing with **three payload types right away**:
       `bytes`, `can_frame`, `event` (events are laid in now, they will be
       needed at stage 3)
+- [ ] Tech debt from the heartbeat era: `device_ws.rs` takes a blocking DB
+      mutex inside the async socket loop — fine for hello/heartbeat, must be
+      moved off the async context (spawn_blocking or a dedicated DB task)
+      before stream frames ride this connection
 - [ ] PC agent (Linux, the same logic as the stand firmware): local
       `ttyUSB`, `socketcan`, TCP — into streams
 - [ ] Leases: acquire / release / timeout / 409 + Retry-After

@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use crate::auth::{AuthDevice, AuthUser, extract_bearer_token, unix_now};
 use crate::errors::AppError;
 use crate::state::AppState;
@@ -39,6 +41,7 @@ pub struct DeviceResponse {
     name: String,
     state: String,
     updated_at: i64,
+    peripherals: Vec<String>,
 }
 
 impl FromRequestParts<AppState> for AuthDevice {
@@ -102,6 +105,7 @@ pub async fn device_create(
                 name,
                 state: "offline".to_string(),
                 updated_at: now,
+                peripherals: Vec::new(),
             },
             token,
         }),
@@ -113,6 +117,23 @@ pub async fn device_list(
     user: AuthUser,
 ) -> Result<Json<Vec<DeviceResponse>>, AppError> {
     let db = state.db.lock().unwrap();
+
+    // peripheral capabilities reported by the device over the WSS channel
+    let mut peripheral_stmt = db.prepare(
+        "SELECT p.device_id, p.name
+              FROM device_peripherals p
+              JOIN devices d ON d.id = p.device_id
+              WHERE d.user_id = ?1
+              ORDER BY p.device_id, p.name",
+    )?;
+    let mut by_device: HashMap<i64, Vec<String>> = HashMap::new();
+    let rows = peripheral_stmt.query_map(params![user.id], |row| {
+        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+    })?;
+    for row in rows {
+        let (device_id, name) = row?;
+        by_device.entry(device_id).or_default().push(name);
+    }
 
     let mut stmt = db.prepare(
         "SELECT d.id, d.name,
@@ -138,6 +159,7 @@ pub async fn device_list(
                     name,
                     state,
                     updated_at,
+                    peripherals: by_device.remove(&id).unwrap_or_default(),
                 })
             },
         )?
@@ -175,7 +197,7 @@ pub async fn device_get_state(
 ) -> Result<Json<DeviceResponse>, AppError> {
     let db = state.db.lock().unwrap();
 
-    match db.query_row(
+    let (name, state, updated_at) = match db.query_row(
         "SELECT d.name,
               CASE WHEN COALESCE(s.updated_at, d.created_at) <= ?3 THEN 'offline'
               ELSE COALESCE(s.state, 'offline') END,
@@ -185,18 +207,31 @@ pub async fn device_get_state(
               WHERE d.id = ?1 AND d.user_id = ?2",
         params![device_id, user.id, unix_now() - DEVICE_ONLINE_TIMEOUT_SECS],
         |row| {
-            Ok(DeviceResponse {
-                id: device_id,
-                name: row.get(0)?,
-                state: row.get(1)?,
-                updated_at: row.get(2)?,
-            })
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
         },
     ) {
-        Ok(resp) => Ok(Json(resp)),
-        Err(rusqlite::Error::QueryReturnedNoRows) => Err(AppError::NotFound),
-        Err(e) => Err(e.into()),
-    }
+        Ok(tuple) => tuple,
+        Err(rusqlite::Error::QueryReturnedNoRows) => return Err(AppError::NotFound),
+        Err(e) => return Err(e.into()),
+    };
+
+    let mut stmt =
+        db.prepare("SELECT name FROM device_peripherals WHERE device_id = ?1 ORDER BY name")?;
+    let peripherals = stmt
+        .query_map(params![device_id], |row| row.get(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    Ok(Json(DeviceResponse {
+        id: device_id,
+        name,
+        state,
+        updated_at,
+        peripherals,
+    }))
 }
 
 pub async fn device_rename(

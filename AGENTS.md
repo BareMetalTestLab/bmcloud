@@ -14,6 +14,7 @@ protocols or the CI-facing API — read them first.
 | `bmcloud-server/src/devices.rs` | device CRUD, state reporting |
 | `bmcloud-server/src/firmwares.rs` | firmware storage, flash jobs, device job polling; a `flashing` job with no report for 10 min fails |
 | `bmcloud-server/src/streams.rs` | data-plane REST era: streams, seq cursors, `out_pending`, hex-encoded chunks |
+| `bmcloud-server/src/device_ws.rs` | device WSS channel: heartbeat, capabilities |
 | `bmcloud-server/src/db.rs` | SQLite schema. No migrations: `CREATE TABLE IF NOT EXISTS` only — adding a column means a new table version or a deliberate decision |
 | `bmcloud-server/src/errors.rs` | `AppError` enum → HTTP via `IntoResponse` |
 | `bmcloud-server/src/bin/farm.rs` | device simulator for manual checks |
@@ -33,6 +34,7 @@ protocols or the CI-facing API — read them first.
   concatenate bytes in Rust, not in SQL.
 - If a change alters behavior described in ARCHITECTURE.md, update the
   document in the same change. Docs are the contract, not decoration.
+- New endpoint gets place in the `api.html` table, with a short description and example request/response.
 - New logic gets unit tests in-module, in the style of `devices.rs` /
   `streams.rs` tests (handlers called directly against an in-memory DB).
 - Never commit secrets. `ansible/inventory.ini` is git-ignored intentionally.

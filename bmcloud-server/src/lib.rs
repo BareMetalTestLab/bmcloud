@@ -1,5 +1,6 @@
 pub mod auth;
 pub mod db;
+pub mod device_ws;
 pub mod devices;
 pub mod errors;
 pub mod firmwares;
@@ -26,6 +27,8 @@ use streams::{
     device_stream_in, device_stream_out, stream_close, stream_open, stream_read, stream_write,
 };
 
+use device_ws::device_ws_connect;
+
 use users::{api_token_create, login, logout, me, register};
 
 use state::AppState;
@@ -47,6 +50,7 @@ pub fn router(state: AppState) -> Router {
         .route("/device/firmware/{id}", get(device_download_firmware))
         .route("/device/job", get(device_next_job))
         .route("/device/job/{id}", post(device_report_job))
+        .route("/device/ws", get(device_ws_connect))
         .route("/devices/{id}/streams", post(stream_open))
         .route("/streams/{id}", delete(stream_close))
         .route("/streams/{id}/data", get(stream_read).post(stream_write))
