@@ -11,22 +11,27 @@ protocols or the CI-facing API — read them first.
 | Path | What is inside |
 |------|----------------|
 | `bmcloud-server/src/users.rs`, `auth.rs` | accounts, sessions, api tokens, `AuthUser` / `AuthDevice` extractors |
-| `bmcloud-server/src/devices.rs` | device CRUD, state reporting |
-| `bmcloud-server/src/firmwares.rs` | firmware storage, flash jobs, device job polling; a `flashing` job with no report for 10 min fails |
+| `bmcloud-server/src/devices.rs` | device CRUD, owner-facing state read |
+| `bmcloud-server/src/firmwares.rs` | firmware storage + REST download, flash jobs: WSS `Job` push + `JobReport` only; a `flashing` job with no report for 10 min fails |
 | `bmcloud-server/src/streams.rs` | data-plane REST era: streams, seq cursors, `out_pending`, hex-encoded chunks |
-| `bmcloud-server/src/device_ws.rs` | device WSS channel: heartbeat, capabilities |
+| `bmcloud-server/src/device_ws.rs` | device WSS channel: binary protobuf frames — capabilities, heartbeat, job push, `JobReport` |
 | `bmcloud-server/src/db.rs` | SQLite schema. No migrations: `CREATE TABLE IF NOT EXISTS` only — adding a column means a new table version or a deliberate decision |
+| `bmcloud-server/src/state.rs` | shared `AppState`: the DB handle + the live WSS socket registry (`ws_connected_since`) |
 | `bmcloud-server/src/errors.rs` | `AppError` enum → HTTP via `IntoResponse` |
-| `bmcloud-server/src/bin/farm.rs` | device simulator for manual checks |
+| `bmcloud-server/src/bin/farm.rs` | WS stand simulator for manual checks: capabilities, heartbeat, flash jobs |
 | `bmcloud-server/static/` | web UI (served by the server) |
 | `bmcloud-server/tests/` | integration tests |
 | `ansible/` | deployment; `inventory.ini` is local-only on purpose |
+| `bmcloud-proto/` | the protobuf contract for the device channel (`proto/bmcloud/device.proto` — envelopes, jobs, transfers; `proto/bmcloud/streams.proto` — peripheral IO) + nanopb limits; `bmcloud-server/build.rs` regenerates the Rust types on every build (protox, no system protoc needed) |
 
 ## Rules
 
 - Match the existing handler style (see `devices.rs`, `streams.rs`):
   `AppError` for all failures, auth via `AuthUser`/`AuthDevice` extractors,
   `state.db.lock()` held for the whole handler, code comments in English.
+- Minimum comments in code. A comment only explains behavior that names
+  and structure don't convey on their own — never history ("used to be…"),
+  never multi-line prose. One short line, only where it aids reading.
 - Every new failure mode is a new `AppError` variant plus an `IntoResponse`
   arm — never a raw `StatusCode` return.
 - Binary data in JSON responses is hex (`streams.rs`), not base64.

@@ -15,3 +15,11 @@ tower-http = { version = "0.6", features = ["fs"] }
 reqwest = { version = "0.12", features = ["json", "cookies"] }
 serde_json = "1"
 rand = "0.10.3"
+prost = "0.13"
+sha2 = "0.10"
+futures-util = "0.3"
+tokio-tungstenite = "0.27"
+
+[build-dependencies]
+prost-build = "0.13"
+protox = "0.7"

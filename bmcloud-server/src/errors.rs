@@ -22,9 +22,7 @@ pub enum AppError {
     Unauthorized,
     Database,
     InvalidDeviceName,
-    InvalidDeviceState,
     InvalidFirmwareName,
-    InvalidJobStatus,
     InvalidPeripheralName,
     InvalidBaud,
     StreamBusy,
@@ -76,15 +74,7 @@ impl IntoResponse for AppError {
             AppError::Unauthorized => (StatusCode::UNAUTHORIZED, "missing or invalid token"),
             AppError::Database => (StatusCode::INTERNAL_SERVER_ERROR, "internal server error"),
             AppError::InvalidDeviceName => (StatusCode::BAD_REQUEST, "invalid device name"),
-            AppError::InvalidDeviceState => (
-                StatusCode::BAD_REQUEST,
-                "invalid device state, expected offline|online|error|busy",
-            ),
             AppError::InvalidFirmwareName => (StatusCode::BAD_REQUEST, "invalid firmware name"),
-            AppError::InvalidJobStatus => (
-                StatusCode::BAD_REQUEST,
-                "invalid job status expected done|failed",
-            ),
             AppError::InvalidPeripheralName => (StatusCode::BAD_REQUEST, "invalid peripheral name"),
             AppError::InvalidBaud => (StatusCode::BAD_REQUEST, "invalid baud"),
             AppError::StreamBusy => (

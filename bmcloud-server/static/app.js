@@ -25,6 +25,9 @@ const flashDeviceSelect = document.getElementById('flash-device');
 const firmwareFileInput = document.getElementById('firmware-file');
 const firmwareFileName = document.getElementById('firmware-file-name');
 const flashBtn = document.getElementById('flash-btn');
+const monPanel = document.getElementById('monitoring-panel');
+const monSummary = document.getElementById('mon-summary');
+const monBody = document.getElementById('mon-body');
 
 async function api(path, method, body) {
     const headers = {};
@@ -77,11 +80,13 @@ async function doLogin() {
 let pollTimer = null;
 let editing = null; // id of the device whose name is currently being renamed
 let devicesById = new Map(); // last known devices, to resolve names in the jobs table
+let lastJobs = []; // last known jobs, for the monitoring view
 
 async function poll() {
     try {
         await load();
         await loadJobs();
+        renderMonitoring();
     } catch (e) {
         msg.textContent = 'Server unreachable';
     }
@@ -92,6 +97,7 @@ function enter() {
     passwordInput.value = '';
     authSection.hidden = true;
     panelSection.hidden = false;
+    monPanel.hidden = false;
     jobsPanel.hidden = false;
     pollTimer = setTimeout(poll, 0)
 }
@@ -100,6 +106,9 @@ async function doLogout() {
     await api('/logout', 'POST');
     authSection.hidden = false;
     panelSection.hidden = true;
+    monPanel.hidden = true;
+    monSummary.textContent = '';
+    monBody.replaceChildren();
     jobsPanel.hidden = true;
     table.hidden = true;
     tbody.replaceChildren();
@@ -133,6 +142,7 @@ async function load() {
     if (resp.status === 401) {
         authSection.hidden = false;
         panelSection.hidden = true;
+        monPanel.hidden = true;
         jobsPanel.hidden = true;
         authError('Session expired, log in again');
         return;
@@ -275,11 +285,13 @@ async function loadJobs() {
     if (resp.status === 401) {
         authSection.hidden = false;
         panelSection.hidden = true;
+        monPanel.hidden = true;
         jobsPanel.hidden = true;
         authError('Session expired, log in again');
         return;
     }
     const jobs = await resp.json();
+    lastJobs = jobs;
     jobsMsg.textContent = jobs.length === 0 ? 'No jobs yet' : '';
     jobsTable.hidden = false;
     jobsBody.replaceChildren();
@@ -309,6 +321,95 @@ async function loadJobs() {
 
         jobsBody.appendChild(tr);
     }
+}
+
+// The monitoring view is derived from the same polls as the CRUD tables:
+// devicesById (the latest /devices) and lastJobs (the latest /jobs).
+function renderMonitoring() {
+    const devices = [...devicesById.values()];
+    if (devices.length === 0) {
+        monSummary.textContent = 'No devices yet';
+        monBody.replaceChildren();
+        return;
+    }
+    const online = devices.filter((d) => d.state !== 'offline').length;
+    const sockets = devices.filter((d) => d.ws_connected_since !== null).length;
+    monSummary.textContent = online + '/' + devices.length + ' online · ' +
+        sockets + ' ws socket' + (sockets === 1 ? '' : 's') + ' live';
+
+    // jobs come newest first - the first one per device is its last job
+    const lastJob = new Map();
+    for (const j of lastJobs) {
+        if (!lastJob.has(j.device_id)) lastJob.set(j.device_id, j);
+    }
+
+    monBody.replaceChildren();
+    for (const d of devices) {
+        const tr = document.createElement('tr');
+
+        const nameTd = document.createElement('td');
+        nameTd.textContent = d.name;
+        tr.appendChild(nameTd);
+
+        const stateTd = document.createElement('td');
+        stateTd.textContent = d.state;
+        stateTd.className = d.state;
+        tr.appendChild(stateTd);
+
+        tr.appendChild(makeWsCell(d));
+
+        const seenTd = document.createElement('td');
+        seenTd.textContent = timeAgo(d.updated_at);
+        seenTd.title = 'last heartbeat or job poll';
+        tr.appendChild(seenTd);
+
+        tr.appendChild(makePeripheralsCell(d));
+        tr.appendChild(makeLastJobCell(lastJob.get(d.id)));
+        monBody.appendChild(tr);
+    }
+}
+
+function makeWsCell(d) {
+    const td = document.createElement('td');
+    const dot = document.createElement('span');
+    dot.className = 'ws-dot ' + (d.ws_connected_since === null ? 'off' : 'on');
+    td.appendChild(dot);
+    td.appendChild(document.createTextNode(
+        d.ws_connected_since === null ? ' closed' : ' ' + timeAgo(d.ws_connected_since)
+    ));
+    return td;
+}
+
+function makePeripheralsCell(d) {
+    const td = document.createElement('td');
+    if (d.peripherals.length === 0) {
+        td.textContent = '—';
+        td.className = 'muted';
+        return td;
+    }
+    for (const p of d.peripherals) {
+        const chip = document.createElement('span');
+        chip.className = 'peri';
+        chip.textContent = p;
+        td.appendChild(chip);
+    }
+    return td;
+}
+
+function makeLastJobCell(j) {
+    const td = document.createElement('td');
+    if (!j) {
+        td.textContent = '—';
+        td.className = 'muted';
+        return td;
+    }
+    const status = document.createElement('span');
+    status.textContent = j.status;
+    status.className = j.status; // reuses the job status colors
+    td.appendChild(status);
+    td.appendChild(document.createTextNode(' · ' + j.fw_name + ' · ' + timeAgo(j.updated_at)));
+    if (j.error) td.title = j.error;
+    return td;
 }
 
 // Rebuilt on every devices refresh; keeps the current selection if the device still exists.

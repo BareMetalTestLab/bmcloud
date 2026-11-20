@@ -30,11 +30,6 @@ pub struct CreateDeviceResponse {
     token: String,
 }
 
-#[derive(Debug, Deserialize)]
-pub struct DeviceStateRequest {
-    state: String,
-}
-
 #[derive(Debug, Serialize)]
 pub struct DeviceResponse {
     id: i64,
@@ -42,6 +37,8 @@ pub struct DeviceResponse {
     state: String,
     updated_at: i64,
     peripherals: Vec<String>,
+    /// Unix secs when the live WSS socket connected, null when there is none.
+    ws_connected_since: Option<i64>,
 }
 
 impl FromRequestParts<AppState> for AuthDevice {
@@ -71,9 +68,9 @@ fn current_device(state: &AppState, headers: &HeaderMap) -> Result<AuthDevice, A
             })
         },
     ) {
-        Ok(device) => return Ok(device),
+        Ok(device) => Ok(device),
         Err(rusqlite::Error::QueryReturnedNoRows) => Err(AppError::Unauthorized),
-        Err(e) => return Err(e.into()),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -106,6 +103,7 @@ pub async fn device_create(
                 state: "offline".to_string(),
                 updated_at: now,
                 peripherals: Vec::new(),
+                ws_connected_since: None,
             },
             token,
         }),
@@ -152,42 +150,21 @@ pub async fn device_list(
             |row| {
                 let id = row.get(0)?;
                 let name = row.get(1)?;
-                let state = row.get(2)?;
+                let reported = row.get(2)?;
                 let updated_at = row.get(3)?;
                 Ok(DeviceResponse {
                     id,
                     name,
-                    state,
+                    state: reported,
                     updated_at,
                     peripherals: by_device.remove(&id).unwrap_or_default(),
+                    ws_connected_since: state.ws_connected_since(id),
                 })
             },
         )?
         .collect::<Result<Vec<_>, _>>()?;
 
     Ok(Json(devices))
-}
-
-pub async fn device_update_state(
-    State(state): State<AppState>,
-    device: AuthDevice,
-    Json(payload): Json<DeviceStateRequest>,
-) -> Result<StatusCode, AppError> {
-    let new_state = payload.state.trim();
-    if !matches!(new_state, "offline" | "online" | "error" | "busy") {
-        return Err(AppError::InvalidDeviceState);
-    }
-    let db = state.db.lock().unwrap();
-
-    db.execute(
-        "INSERT INTO device_state (device_id, state, updated_at)
-         VALUES (?1, ?2, ?3)
-         ON CONFLICT(device_id) DO UPDATE
-         SET state = excluded.state, updated_at = excluded.updated_at",
-        params![device.id, new_state, unix_now()],
-    )?;
-
-    Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn device_get_state(
@@ -197,7 +174,7 @@ pub async fn device_get_state(
 ) -> Result<Json<DeviceResponse>, AppError> {
     let db = state.db.lock().unwrap();
 
-    let (name, state, updated_at) = match db.query_row(
+    let (name, reported, updated_at) = match db.query_row(
         "SELECT d.name,
               CASE WHEN COALESCE(s.updated_at, d.created_at) <= ?3 THEN 'offline'
               ELSE COALESCE(s.state, 'offline') END,
@@ -228,9 +205,10 @@ pub async fn device_get_state(
     Ok(Json(DeviceResponse {
         id: device_id,
         name,
-        state,
+        state: reported,
         updated_at,
         peripherals,
+        ws_connected_since: state.ws_connected_since(device_id),
     }))
 }
 
@@ -329,5 +307,41 @@ mod tests {
     async fn fresh_report_keeps_its_state() {
         assert_eq!(displayed_state("online", unix_now()).await, "online");
         assert_eq!(displayed_state("busy", unix_now()).await, "busy");
+    }
+
+    // The list and the state endpoint both expose the live-socket fact.
+    #[tokio::test]
+    async fn live_socket_is_visible_in_list_and_state() {
+        let state = AppState::new(db::init_memory().unwrap());
+        {
+            let conn = state.db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO users (email, password_hash) VALUES ('a@mail.ru', 'x')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO devices (user_id, name, token, created_at) VALUES (1, 'dev', 'tok', 1)",
+                [],
+            )
+            .unwrap();
+        }
+        assert_eq!(state.ws_connected_since(1), None);
+
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let handle = state.ws_connect(1, unix_now(), tx);
+        let devices = device_list(State(state.clone()), auth_user())
+            .await
+            .unwrap();
+        assert!(devices.0[0].ws_connected_since.is_some());
+
+        let one = device_get_state(State(state.clone()), Path(1), auth_user())
+            .await
+            .unwrap();
+        assert!(one.0.ws_connected_since.is_some());
+
+        state.ws_disconnect(1, handle);
+        let devices = device_list(State(state), auth_user()).await.unwrap();
+        assert_eq!(devices.0[0].ws_connected_since, None);
     }
 }

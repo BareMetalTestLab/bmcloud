@@ -1,0 +1,3 @@
+[submodule "bmcloud-proto"]
+	path = bmcloud-proto
+	url = https://github.com/BareMetalTestLab/bmcloud-proto.git

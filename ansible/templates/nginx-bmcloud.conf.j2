@@ -22,6 +22,9 @@ server {
 
     # Hardening.
     ssl_protocols TLSv1.2 TLSv1.3;
+    # Small TLS records: the ESP32 stand uses 4 KB record buffers to fit two
+    # TLS clients in RAM; the default 16k records would break its downloads.
+    ssl_buffer_size 4k;
     add_header Strict-Transport-Security "max-age=31536000" always;
     add_header X-Content-Type-Options nosniff always;
     add_header X-Frame-Options DENY always;

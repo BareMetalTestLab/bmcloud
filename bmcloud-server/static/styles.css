@@ -194,6 +194,44 @@ td {
 }
 
 #msg { color: var(--muted); min-height: 1.2em; }
+
+/* Monitoring panel: live ws state, peripheral chips, last job */
+.mon-summary {
+    color: var(--muted);
+    min-height: 1.2em;
+}
+
+.ws-dot {
+    display: inline-block;
+    width: 0.55rem;
+    height: 0.55rem;
+    margin-right: 0.35rem;
+    border-radius: 50%;
+    vertical-align: middle;
+}
+
+.ws-dot.on {
+    background: #2ecc71;
+    box-shadow: 0 0 6px #2ecc71;
+}
+
+.ws-dot.off {
+    background: #333;
+    border: 1px solid var(--border);
+}
+
+.peri {
+    display: inline-block;
+    margin: 0.1rem 0.25rem 0.1rem 0;
+    padding: 0.05rem 0.5rem;
+    background: var(--fill);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    font-size: 0.78rem;
+    white-space: nowrap;
+}
+
+td.muted { color: var(--muted); }
 #jobs-msg { color: var(--muted); min-height: 1.2em; }
 #auth-msg { min-height: 1.2em; }
 #auth-msg.err { color: var(--accent); }

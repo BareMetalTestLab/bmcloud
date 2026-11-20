@@ -35,34 +35,53 @@ flowchart LR
         dut["DUT — the device under test"]
     end
 
-    user -- "HTTPS: pages, login<br/>WSS: live data (terminals)" --> server
-    ci -- "HTTPS: REST requests<br/>(api token) — stays REST" --> server
-    box -- "one outgoing WSS connection:<br/>control, jobs, peripheral streams" --> server
-    box -- "HTTPS GET: firmware download" --> server
+    user -- "HTTPS: pages, login" --> server
+    user -- "WS: live data (terminals)" --> server
+    ci -- "HTTPS: REST requests (api token)" --> server
+    box -- "one outgoing WSS connection:<br/>control, jobs, streams,<br/>blob transfers (firmware)" --> server
     box -- "wires: SWD/RTT, UART, RS232,<br/>RS485, CAN, GPIO, 24 V" --> dut
+
+    linkStyle 0,2 stroke:#16a34a,stroke-width:2px
+    linkStyle 1,3 stroke:#2563eb,stroke-width:2.5px
 ```
+
+Color code for all diagrams: **blue 🔵 — WS/WSS**, **green 🟢 — HTTP(S)**,
+gray or untagged — physical wires and local hops. Sequence-diagram messages
+carry the same emoji tags.
 
 ## Three channels — the answer to "which channels does it run on"
 
 | # | Channel | Who with whom | Protocol | What is carried |
 |---|---------|---------------|----------|-----------------|
-| 1 | **Control** | stand → server | one outgoing WSS connection | token, heartbeat and state, **the peripheral list**, commands: jobs, open/close a stream |
+| 1 | **Control** | stand → server | one outgoing WSS connection | token, heartbeat and state, **the peripheral list**, commands: jobs, open/close a stream, blob transfers |
 | 2 | **Requests** | user and CI → server | HTTPS REST — stays forever | create a device, upload firmware, acquire/release, send/fetch data |
 | 3 | **Peripheral streams** | stand ↔ server ↔ consumer | inside the stand's WSS; for the consumer — a WS subscription or REST | UART/RTT/RS bytes, CAN frames, GPIO levels, events: registers, core dump |
 
 Who gets reworked and who doesn't:
 
-- **Exactly one leg migrates REST → WSS: stand → server.** CI requests are
-  short and one-shot — REST is ideal for them and stays. Stand polling dies,
-  because the server needs to push commands to the stand, and streams need
-  continuous transfer in both directions.
+- **The stand speaks WSS only; users and CI speak REST only.** Exactly one
+  leg migrates REST → WSS: stand → server. CI requests are short and
+  one-shot — REST is ideal for them and stays. Stand polling dies: the server
+  must push commands to the stand, and streams need continuous transfer.
 - **Channel 1 is one connection**, all flows are multiplexed inside it:
-  jobs, `uart0` bytes, `can0` frames. Each flow has its own id (a stream).
-- **Firmware is the exception:** the binary travels as a plain HTTPS GET,
-  not over WSS. Control says "job #42"; the body downloads over HTTP.
-- **Transition period:** the stand's REST endpoints (job polling, state,
-  stream data) live until the firmware moves to WSS; firmware v1 works with
-  the old endpoints, and once switched the polling is removed.
+  jobs, `uart0` bytes, `can0` frames, blob transfers. Each flow has its own
+  id (a stream).
+- **Blobs (firmware now, core dumps at stage 3) ride the same WSS** as
+  chunked transfers, not as separate HTTP downloads: one TLS context on the
+  ESP32, one auth path, reconnect-and-retry for free. The price is paid by
+  the transfer design:
+  - chunks of 8–16 KB, an ack window of a few chunks in flight;
+  - control frames (heartbeat, commands) always overtake bulk chunks in the
+    send queue — on both ends;
+  - `sha256` + size travel with the job; the stand verifies both **before**
+    it starts flashing;
+  - one generic transfer mechanism (`begin` / `chunk` / `end` + transfer id),
+    reused later for artifact uploads in the opposite direction.
+- **Transition period:** the device leg is WSS-only for control — job push
+  (`Job` at creation and as a backlog on reconnect, at-least-once),
+  `JobReport` back, heartbeat state; the old REST job polling/report and
+  state endpoints are removed. The firmware download is the last REST piece
+  on this leg, until blob transfers move it into the same socket.
 
 ## Diagram 1. Stand connection and the peripheral list from the device
 
@@ -75,17 +94,17 @@ sequenceDiagram
     participant S as Server
     participant B as Stand
 
-    U->>S: create a device (name)
-    S-->>U: device token
+    U->>S: 🟢 create a device (name)
+    S-->>U: 🟢 device token
     Note over U,B: the token is baked into the stand firmware at stand setup (once)
-    B->>S: WSS connect + token
-    S-->>B: connection accepted
-    B->>S: capabilities — what I have:<br/>uart0, rs232_0, rs485_0, can0, gpio0..7, rtt0
+    B->>S: 🔵 WSS connect + token
+    S-->>B: 🔵 connection accepted
+    B->>S: 🔵 capabilities — what I have:<br/>uart0, rs232_0, rs485_0, can0, gpio0..7, rtt0
     S->>S: store the device's peripheral list
-    B->>S: heartbeat every 10 s + state (online/busy/error)
+    B->>S: 🔵 heartbeat every 10 s + state (online/busy/error)
     Note over B,S: heartbeat gone — after 30 s the server shows "offline"
-    U->>S: open the device
-    S-->>U: online, the peripheral list, their state
+    U->>S: 🟢 open the device
+    S-->>U: 🟢 online, the peripheral list, their state
 ```
 
 ## Diagram 2. DUT flashing (the existing scenario, unchanged in essence)
@@ -97,16 +116,16 @@ sequenceDiagram
     participant B as Stand
     participant D as DUT
 
-    CI->>S: POST flash the device (binary, api token)
+    CI->>S: 🟢 POST flash the device (binary, api token)
     S->>S: job pending, firmware in storage
-    B->>S: any jobs for me? (WSS command — REST polling today)
-    S-->>B: job: firmware #42
-    B->>S: give me firmware #42 (HTTPS GET)
-    S-->>B: the binary
+    S-->>B: 🔵 job: firmware #42 (sha256, size)
+    B->>S: 🔵 transfer: request firmware #42
+    S-->>B: 🔵 transfer: chunks of 8–16 KB, control frames overtake bulk
+    B->>B: verify sha256 + size before flashing
     B->>D: flash over SWD (or via a bootloader over UART/RS232)
-    B->>S: status flashing → done or failed
-    CI->>S: how is the job?
-    S-->>CI: done
+    B->>S: 🔵 status flashing → done or failed
+    CI->>S: 🟢 how is the job?
+    S-->>CI: 🟢 done
     Note over B,D: while and after flashing you can read UART/RTT at the same time — next diagram
 ```
 
@@ -125,27 +144,27 @@ sequenceDiagram
     participant B as Stand
     participant D as DUT
 
-    P->>S: open uart0, 115200 baud (occupy the peripheral)
-    S->>B: over WSS: open stream uart0
+    P->>S: 🟢 open uart0, 115200 baud (occupy the peripheral)
+    S->>B: 🔵 open stream uart0
     B->>D: configure the UART pins
 
     rect rgb(235, 245, 255)
         Note over P,D: WRITE — data goes to the DUT
-        P->>S: write: "AT+VERSION\n"
-        S->>B: WSS: stream uart0, bytes
+        P->>S: 🟢 write: "AT+VERSION\n"
+        S->>B: 🔵 stream uart0, bytes
         B->>D: TX pin → to the device
     end
 
     rect rgb(235, 255, 235)
         Note over D,P: READ — data comes from the DUT
         D->>B: RX pin: "VERSION=1.2.3\n"
-        B->>S: WSS: stream uart0, bytes
+        B->>S: 🔵 stream uart0, bytes
         S->>S: put into the session buffer and the log
-        S-->>P: to the browser — pushed over WebSocket,<br/>CI — fetches via REST (or subscribes too)
+        S-->>P: 🟢/🔵 browser — WS push,<br/>CI — REST fetch (or a WS subscription)
     end
 
-    P->>S: close uart0 (release)
-    S->>B: over WSS: close the stream
+    P->>S: 🟢 close uart0 (release)
+    S->>B: 🔵 close the stream
 ```
 
 The same scheme works for any peripheral; only the shape of the "data"
@@ -184,10 +203,10 @@ sequenceDiagram
     participant CI as CI
     D-->>D: hardfault — the firmware died
     B->>D: SWD: halt, read registers and stack
-    B->>S: "registers" event (WSS)
+    B->>S: 🔵 "registers" event
     S->>S: attach to the current job
-    CI->>S: GET /jobs/{id}/artifacts
-    S-->>CI: registers.json, the log, the verdict
+    CI->>S: 🟢 GET /jobs/{id}/artifacts
+    S-->>CI: 🟢 registers.json, the log, the verdict
 ```
 
 Artifacts are visible in the web UI next to the job log and are fetched over
@@ -207,18 +226,34 @@ sequenceDiagram
     participant B as Stand
     participant D as DUT
 
-    CI->>S: acquire the device esp32-stand-1
-    CI->>S: flash firmware.bin
+    CI->>S: 🟢 acquire the device esp32-stand-1
+    CI->>S: 🟢 flash firmware.bin
+    S-->>B: 🔵 job: firmware (sha256, size)
+    B->>S: 🔵 transfer acks, control frames overtake bulk
+    B->>B: verify sha256 + size
     B->>D: SWD flashing
-    CI->>S: power: turn channel 1 on
+    B->>S: 🔵 job done
+
+    CI->>S: 🟢 power: turn channel 1 on
+    S->>B: 🔵 power ch1 on
     B->>D: 24 V is applied
-    CI->>S: read uart0, wait for the line "BOOT OK" (timeout 10 s)
-    D-->>CI: via the stand and the server: "BOOT OK"
-    CI->>S: can0: send frame 0x123
+
+    CI->>S: 🟢 read uart0, wait for the line "BOOT OK" (timeout 10 s)
+    S->>B: 🔵 open stream uart0
+    D->>B: "BOOT OK" on the RX pin
+    B->>S: 🔵 stream uart0, bytes
+    S-->>CI: 🟢 pattern found
+
+    CI->>S: 🟢 can0: send frame 0x123
+    S->>B: 🔵 stream can0, frame 0x123
     B->>D: the frame goes onto the bus
-    D-->>CI: via the stand and the server: answer frame 0x456
+    D->>B: answer frame 0x456 on the bus
+    B->>S: 🔵 stream can0, frame 0x456
+    S-->>CI: 🟢 answer frame 0x456
+
     CI->>CI: checks passed — the test is green
-    CI->>S: power: off, release the device
+    CI->>S: 🟢 power: off, release the device
+    S->>B: 🔵 close the streams, power off
 ```
 
 ## How CI works with the stand: three levels of convenience
@@ -273,6 +308,8 @@ flowchart LR
     tool -- "WSS: TCP tunnel" --> server
     server -- "WSS relay" --> stand
     stand -- "wires + TCP to the DUT" --> dut
+
+    linkStyle 3,4,5,6 stroke:#2563eb,stroke-width:2.5px
 ```
 
 ```sh
@@ -406,8 +443,9 @@ Exact timings are local stand scenarios only (see "Load tests").
 | 2 | DMA on UART RX | 5 Mbit/s byte by byte ≈ 500k interrupts/s; TWAI has its own queue |
 | 3 | store-and-forward: a RAM/flash buffer with resend | WiFi flapping must not ruin a test |
 | 4 | one WSS connection, streams multiplexed | a separate TLS per peripheral is unaffordable |
-| 5 | SPI expansion: MCP2518 (CAN FD), SC16IS752 (extra UART) | TWAI can't do FD, not enough pins |
-| 6 | an SPI slot for a W5500 on the board | optional Ethernet against WiFi jitter |
+| 5 | blob transfers over the same WSS: chunks of 8–16 KB, an ack window, control frames overtake bulk, sha256 + size verified before flashing | one TLS context and one auth path on the ESP32; priority keeps the heartbeat alive during transfers |
+| 6 | SPI expansion: MCP2518 (CAN FD), SC16IS752 (extra UART) | TWAI can't do FD, not enough pins |
+| 7 | an SPI slot for a W5500 on the board | optional Ethernet against WiFi jitter |
 
 **Verdict:** the CPU is not the bottleneck. The bottlenecks are the WSS
 channel (~0.5 MB/s comfortable) and WiFi jitter; ~95% of scenarios stream as
@@ -480,21 +518,28 @@ the hardware stand (phase 2) — when the phases change, the test doesn't.
 
 ## Competitors and neighbors
 
+Every cell: the core answer first, caveats in parentheses. The bmcloud column
+is the target state (see the sections above); the rest is factual.
+
 | | bmcloud | vcon.io | Labgrid | LAVA | Spotflow / Memfault |
 |---|---|---|---|---|---|
 | What it is | a dispatcher of integration stands | a "flash and read the UART" cloud | an open-source stand framework | a stand farm (Linaro) | observability for firmware from inside |
-| Agent | stand hardware or a PC agent, outgoing WSS, works behind NAT | an ESP32 board wired to the DUT | an exporter on the stand's PC | a PC dispatcher on the stand's network | an SDK inside the DUT firmware |
-| DUT firmware | SWD / bootloader | SWD | via the PC's resources | depends on the stand | OTA only, needs live firmware |
-| CAN / RS232 / RS485 / IO / power | native | no | yes, manually via the PC | partly | no |
-| DUT services over the network (WS, Modbus TCP) | tunnel (level 2) | no | yes, if the PC is on the DUT's network | yes | — (the DUT reaches the cloud itself) |
-| Queue for the hardware | a lease (planned) | no | yes, a lease coordinator | yes | — |
-| Hosting | self-hosted, one binary + SQLite | their cloud, firmware goes through their servers | self-hosted, Python | self-hosted, heavy to deploy | their cloud |
-| Stand behind NAT | yes | yes | no, needs direct reachability | no | — |
-| Dead DUT | reachable | reachable | reachable | reachable | silent |
-| Audience | a lab + CI | CI for firmware | embedded teams | large labs | a fleet of devices in the field |
-
-"Planned" — the target state described by the sections above; the rest is
-factual.
+| Agent | the stand board or a PC agent (one outgoing WSS) | an ESP32 board (wired to the DUT) | an exporter (on a bench PC) | a dispatcher (on a bench PC) | an SDK (inside the DUT firmware) |
+| Bench PC required | no (the stand is self-contained) | no (a wired board) | yes (a host for the exporter) | yes (a host for the dispatcher) | — (no bench at all) |
+| Stand behind NAT | yes (one outgoing WSS) | yes (outgoing connection) | yes (exporter dials out; a public coordinator or VPN — an unorthodox setup) | partly (a reachable lab network is assumed) | — |
+| Hosting | self-hosted (one binary + SQLite) | their cloud (firmware passes through their servers) | self-hosted (a Python stack) | self-hosted (multi-component, heavy) | their cloud |
+| Entry cost | low (run one binary, connect a board) | low (wire a board, get a key) | high (coordinator + exporter + configs) | high (a farm to operate) | low (add the SDK) |
+| DUT flashing | SWD or a bootloader (a protocol job + blob transfer) | SWD | yes (any probe the exporter drives) | yes (depends on the stand setup) | OTA only (needs live firmware) |
+| CAN / RS232 / RS485 / IO / power | native (on the stand board) | no (SWD + UART only) | yes (assembled from external PDUs, relays, adapters) | partly (depends on the setup) | no |
+| DUT network services (WS, Modbus TCP) | yes (a tunnel, level 2) | no | yes (if the exporter host sits on the DUT's network) | yes (on the dispatcher's network) | — (the DUT reaches the cloud itself) |
+| Queue for the hardware | yes (leases; planned) | no | yes (a lease coordinator) | yes (device allocation) | — |
+| Existing tests run unchanged | yes (socket://, socketcand, any TCP client) | no (tests read the log via their API) | no (tests are written against the Labgrid API) | no (jobs are written for LAVA) | — |
+| Crash registers / core dump | yes (an SWD halt; a protocol event + artifact) | no | partly (through an attached debugger) | no | yes (core dumps with decoding) |
+| Embedded Linux CI (boot, SSH, rootfs) | no (bare-metal focus) | no | yes (its home ground) | yes (its home ground) | — |
+| Equipment ecosystem | one stand board (covers the common 80%) | — (two interfaces) | huge (years of drivers: PDUs, relays, probes) | large (board farm hardware) | — |
+| Web UI out of the box | yes (devices, jobs, logs, artifacts) | yes (their dash) | no (CLI and a client library) | yes (a web UI) | yes (dashboards) |
+| Works with a dead DUT | yes (external SWD access) | yes | yes | yes | no (silent when the firmware is dead) |
+| Audience | small teams, distributed stands, a lab + CI | CI for firmware | embedded teams (a managed lab) | large labs | a fleet of devices in the field |
 
 ## Everything in one table
 

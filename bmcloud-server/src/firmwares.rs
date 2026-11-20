@@ -1,10 +1,13 @@
 use crate::auth::{AuthDevice, AuthUser, unix_now};
+use crate::device_ws::encode;
 use crate::errors::AppError;
+use crate::pb::{self, ServerMessage};
 use crate::state::AppState;
 
 use axum::{
     Json,
     body::Bytes,
+    extract::ws::Message,
     extract::{Path, Query, State},
     http::{HeaderName, StatusCode, header},
 };
@@ -12,6 +15,8 @@ use axum::{
 use rusqlite::params;
 
 use serde::{Deserialize, Serialize};
+
+use sha2::{Digest, Sha256};
 
 /// How long a claimed job may stay in `flashing` without a report before it
 /// is considered dead (the device crashed or rebooted mid-flash) and failed.
@@ -31,24 +36,13 @@ pub struct FlashResponse {
 }
 
 #[derive(Debug, Serialize)]
-pub struct DeviceJobResponse {
-    job_id: i64,
-    firmware_id: i64,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct JobReportRequest {
-    status: String,
-    error: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
 pub struct JobResponse {
     job_id: i64,
     device_id: i64,
     fw_name: String,
     status: String,
     error: Option<String>,
+    updated_at: i64,
 }
 
 pub async fn upload_firmware_and_create_job(
@@ -92,6 +86,13 @@ pub async fn upload_firmware_and_create_job(
     let job_id = db.last_insert_rowid();
     tx.commit()?;
 
+    // Push the job over the device channel; no socket or a full queue just
+    // leaves it pending for the reconnect backlog.
+    let _pushed = state.ws_send(
+        device_id,
+        job_frame(job_id, firmware_id, body.len() as i64, &body),
+    );
+
     Ok((
         StatusCode::CREATED,
         Json(FlashResponse {
@@ -103,57 +104,61 @@ pub async fn upload_firmware_and_create_job(
     ))
 }
 
-pub async fn device_next_job(
-    State(state): State<AppState>,
-    device: AuthDevice,
-) -> Result<Json<DeviceJobResponse>, AppError> {
+/// A `Job` push frame; sha256 is computed here, not stored (≤ 8 MB blobs, rare pushes).
+fn job_frame(job_id: i64, firmware_id: i64, size: i64, data: &[u8]) -> Message {
+    encode(ServerMessage {
+        msg: Some(pb::server_message::Msg::Job(pb::Job {
+            job_id: job_id as u64,
+            firmware: Some(pb::Firmware {
+                firmware_id: firmware_id as u64,
+                size: size as u64,
+                sha256: Sha256::digest(data).to_vec(),
+            }),
+        })),
+    })
+}
+
+/// Encoded `Job` frames for the device's pending jobs, oldest first — the reconnect backlog.
+pub fn pending_job_frames(state: &AppState, device_id: i64) -> rusqlite::Result<Vec<Message>> {
     let db = state.db.lock().unwrap();
-    let now = unix_now();
-
-    db.execute(
-        "INSERT INTO device_state (device_id, state, updated_at)
-              VALUES (?1, 'online', ?2)
-              ON CONFLICT(device_id) DO UPDATE
-              SET state = CASE WHEN device_state.state = 'error' THEN 'error' ELSE 'online' END,
-              updated_at = excluded.updated_at",
-        params![device.id, now],
+    let mut stmt = db.prepare(
+        "SELECT j.id, f.id, f.size, f.data
+         FROM flash_jobs j
+         JOIN firmwares f ON f.id = j.firmware_id
+         WHERE j.device_id = ?1 AND j.status = 'pending'
+         ORDER BY j.id",
     )?;
+    stmt.query_map(params![device_id], |row| {
+        let data: Vec<u8> = row.get(3)?;
+        Ok(job_frame(row.get(0)?, row.get(1)?, row.get(2)?, &data))
+    })?
+    .collect()
+}
 
-    db.execute(
-        "UPDATE flash_jobs SET status = 'failed', updated_at = ?1,
-              error = 'no report from device'
-              WHERE device_id = ?2 AND status = 'flashing'
-              AND updated_at <= ?1 - ?3",
-        params![now, device.id, FLASH_REPORT_TIMEOUT_SECS],
-    )?;
-
-    let job: Option<(i64, i64)> = db
-        .query_row(
-            "SELECT id, firmware_id FROM flash_jobs
-             WHERE device_id = ?1 AND status = 'pending'
-             ORDER BY id LIMIT 1",
-            params![device.id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .map(Some)
-        .or_else(|e| match e {
-            rusqlite::Error::QueryReturnedNoRows => Ok(None),
-            other => Err(other),
-        })?;
-
-    let Some((job_id, firmware_id)) = job else {
-        return Err(AppError::NotFound);
+/// FLASHING claims (and re-refreshes), DONE/FAILED finish; `Ok(false)` = unknown, foreign or finished.
+pub fn apply_job_report(
+    state: &AppState,
+    device_id: i64,
+    job_id: u64,
+    status: pb::job_report::Status,
+    error: &str,
+) -> rusqlite::Result<bool> {
+    let (new_status, error) = match status {
+        pb::job_report::Status::JobFlashing => ("flashing", None),
+        pb::job_report::Status::JobDone => ("done", None),
+        pb::job_report::Status::JobFailed => {
+            ("failed", if error.is_empty() { None } else { Some(error) })
+        }
+        // The socket filters this out before calling; defense in depth.
+        pb::job_report::Status::JobUnspecified => return Ok(false),
     };
-
-    db.execute(
-        "UPDATE flash_jobs SET status = 'flashing', updated_at = ?2 WHERE id = ?1",
-        params![job_id, now],
+    let db = state.db.lock().unwrap();
+    let updated = db.execute(
+        "UPDATE flash_jobs SET status = ?1, error = ?2, updated_at = ?3
+         WHERE id = ?4 AND device_id = ?5 AND status IN ('pending','flashing')",
+        params![new_status, error, unix_now(), job_id as i64, device_id],
     )?;
-
-    Ok(Json(DeviceJobResponse {
-        job_id,
-        firmware_id,
-    }))
+    Ok(updated == 1)
 }
 
 pub async fn device_download_firmware(
@@ -176,38 +181,13 @@ pub async fn device_download_firmware(
     Ok(([(header::CONTENT_TYPE, "application/octet-stream")], data))
 }
 
-pub async fn device_report_job(
-    State(state): State<AppState>,
-    Path(job_id): Path<i64>,
-    device: AuthDevice,
-    Json(payload): Json<JobReportRequest>,
-) -> Result<StatusCode, AppError> {
-    if !matches!(payload.status.as_str(), "done" | "failed") {
-        return Err(AppError::InvalidJobStatus);
-    }
-
-    let db = state.db.lock().unwrap();
-    let updated = db.execute(
-        "UPDATE flash_jobs SET status = ?1, error = ?2, updated_at = ?3
-         WHERE id = ?4 AND device_id = ?5 AND status = 'flashing'",
-        params![payload.status, payload.error, unix_now(), job_id, device.id],
-    )?;
-
-    if updated == 0 {
-        return Err(AppError::NotFound);
-    }
-    Ok(StatusCode::NO_CONTENT)
-}
-
 pub async fn list_jobs(
     State(state): State<AppState>,
     user: AuthUser,
 ) -> Result<Json<Vec<JobResponse>>, AppError> {
     let db = state.db.lock().unwrap();
 
-    // The same reap as in device_next_job, from the user's side: a job whose
-    // device never came back fails here too, so the dashboard does not show
-    // an eternal "flashing" row.
+    // Reap on read: a flashing job whose stand never reported fails here, so the dashboard shows no eternal row.
     db.execute(
         "UPDATE flash_jobs SET status = 'failed', updated_at = ?1,
               error = 'no report from device'
@@ -217,7 +197,7 @@ pub async fn list_jobs(
     )?;
 
     let mut stmt = db.prepare(
-        "SELECT j.id, j.device_id, f.name, j.status, j.error
+        "SELECT j.id, j.device_id, f.name, j.status, j.error, j.updated_at
               FROM flash_jobs j
               JOIN devices d ON d.id = j.device_id
               JOIN firmwares f ON f.id = j.firmware_id
@@ -232,12 +212,14 @@ pub async fn list_jobs(
             let fw_name = row.get(2)?;
             let status = row.get(3)?;
             let error = row.get(4)?;
+            let updated_at = row.get(5)?;
             Ok(JobResponse {
                 job_id,
                 device_id,
                 fw_name,
                 status,
                 error,
+                updated_at,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -279,35 +261,11 @@ mod tests {
         .unwrap();
     }
 
-    fn test_device() -> AuthDevice {
-        AuthDevice {
+    fn owner() -> AuthUser {
+        AuthUser {
             id: 1,
-            name: "dev".to_string(),
+            email: "a@mail.ru".to_string(),
         }
-    }
-
-    #[tokio::test]
-    async fn stale_flashing_job_is_failed_without_retry() {
-        let state = AppState::new(db::init_memory().unwrap());
-        {
-            let conn = state.db.lock().unwrap();
-            silent_device_job(&conn);
-        }
-
-        // no pending work for the device - the stale job did not come back
-        let resp = device_next_job(State(state.clone()), test_device()).await;
-        assert_eq!(resp.unwrap_err(), AppError::NotFound);
-
-        let conn = state.db.lock().unwrap();
-        let (status, error): (String, Option<String>) = conn
-            .query_row(
-                "SELECT status, error FROM flash_jobs WHERE id = 1",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!(status, "failed");
-        assert_eq!(error.as_deref(), Some("no report from device"));
     }
 
     #[tokio::test]
@@ -318,19 +276,12 @@ mod tests {
             silent_device_job(&conn);
         }
 
-        let jobs = list_jobs(
-            State(state.clone()),
-            AuthUser {
-                id: 1,
-                email: "a@mail.ru".to_string(),
-            },
-        )
-        .await
-        .unwrap();
+        let jobs = list_jobs(State(state), owner()).await.unwrap();
 
         assert_eq!(jobs.0.len(), 1);
         assert_eq!(jobs.0[0].status, "failed");
         assert_eq!(jobs.0[0].error.as_deref(), Some("no report from device"));
+        assert!(jobs.0[0].updated_at >= unix_now() - 1); // reaped just now
     }
 
     #[tokio::test]
@@ -344,66 +295,137 @@ mod tests {
                 .unwrap();
         }
 
-        let resp = device_next_job(State(state.clone()), test_device()).await;
-        // no pending jobs and the live flashing one is left alone
-        assert_eq!(resp.unwrap_err(), AppError::NotFound);
+        let jobs = list_jobs(State(state), owner()).await.unwrap();
+        assert_eq!(jobs.0[0].status, "flashing");
+    }
+
+    // ---------------------------------------------------- the WSS push era
+
+    async fn upload(state: &AppState, body: &'static [u8]) -> FlashResponse {
+        let (_, resp) = upload_firmware_and_create_job(
+            State(state.clone()),
+            Path(1),
+            owner(),
+            Query(FlashQuery {
+                name: "app.bin".to_string(),
+            }),
+            Bytes::from_static(body),
+        )
+        .await
+        .unwrap();
+        resp.0
+    }
+
+    #[tokio::test]
+    async fn upload_pushes_the_job_to_a_live_socket() {
+        let state = AppState::new(db::init_memory().unwrap());
+        {
+            let conn = state.db.lock().unwrap();
+            user_and_device(&conn);
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        state.ws_connect(1, unix_now(), tx);
+
+        let flash = upload(&state, &[1, 2, 3, 4]).await;
+
+        let Message::Binary(bytes) = rx.try_recv().unwrap() else {
+            panic!("expected a binary frame");
+        };
+        use prost::Message as _;
+        use sha2::Digest as _;
+        match ServerMessage::decode(bytes.as_ref()).unwrap().msg {
+            Some(pb::server_message::Msg::Job(job)) => {
+                assert_eq!(job.job_id, flash.job_id as u64);
+                let firmware = job.firmware.unwrap();
+                assert_eq!(firmware.firmware_id, flash.firmware_id as u64);
+                assert_eq!(firmware.size, 4);
+                assert_eq!(&firmware.sha256[..], &Sha256::digest([1, 2, 3, 4])[..]);
+            }
+            other => panic!("expected a job push, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn upload_without_a_socket_leaves_the_job_for_the_backlog() {
+        let state = AppState::new(db::init_memory().unwrap());
+        {
+            let conn = state.db.lock().unwrap();
+            user_and_device(&conn);
+        }
+
+        let flash = upload(&state, &[9]).await; // no live socket — no push, no error
+        assert_eq!(flash.size, 1);
+
+        let backlog = pending_job_frames(&state, 1).unwrap();
+        assert_eq!(backlog.len(), 1); // it waits for the reconnect instead
+    }
+
+    #[test]
+    fn flashing_report_refreshes_the_flashing_watchdog() {
+        let state = AppState::new(db::init_memory().unwrap());
+        {
+            let conn = state.db.lock().unwrap();
+            silent_device_job(&conn);
+        }
+
+        assert!(apply_job_report(&state, 1, 1, pb::job_report::Status::JobFlashing, "",).unwrap());
+
         let conn = state.db.lock().unwrap();
-        let status: String = conn
-            .query_row("SELECT status FROM flash_jobs WHERE id = 1", [], |r| {
-                r.get(0)
-            })
+        let (status, updated_at): (String, i64) = conn
+            .query_row(
+                "SELECT status, updated_at FROM flash_jobs WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
             .unwrap();
         assert_eq!(status, "flashing");
+        assert!(updated_at >= unix_now() - 1); // a long flash keeps re-sending FLASHING
     }
 
-    #[tokio::test]
-    async fn poll_marks_the_device_online() {
+    #[test]
+    fn failed_report_without_text_stores_no_error() {
         let state = AppState::new(db::init_memory().unwrap());
         {
             let conn = state.db.lock().unwrap();
-            user_and_device(&conn);
+            silent_device_job(&conn);
         }
 
-        // 404 = no work, but the poll still counts as a ping
-        let resp = device_next_job(State(state.clone()), test_device()).await;
-        assert_eq!(resp.unwrap_err(), AppError::NotFound);
+        assert!(apply_job_report(&state, 1, 1, pb::job_report::Status::JobFailed, "",).unwrap());
 
         let conn = state.db.lock().unwrap();
-        let (reported, updated_at): (String, i64) = conn
+        let (status, error): (String, Option<String>) = conn
             .query_row(
-                "SELECT state, updated_at FROM device_state WHERE device_id = 1",
+                "SELECT status, error FROM flash_jobs WHERE id = 1",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
-        assert_eq!(reported, "online");
-        assert!(updated_at >= unix_now() - 1);
+        assert_eq!(status, "failed");
+        assert_eq!(error, None);
     }
 
-    #[tokio::test]
-    async fn poll_refreshes_but_keeps_error_state() {
+    #[test]
+    fn report_for_a_foreign_device_is_rejected() {
         let state = AppState::new(db::init_memory().unwrap());
         {
             let conn = state.db.lock().unwrap();
-            user_and_device(&conn);
+            silent_device_job(&conn); // job belongs to device 1
             conn.execute(
-                "INSERT INTO device_state (device_id, state, updated_at) VALUES (1, 'error', 1)",
+                "INSERT INTO devices (user_id, name, token, created_at) VALUES (1, 'other', 'tok2', 1)",
                 [],
             )
             .unwrap();
         }
 
-        let _ = device_next_job(State(state.clone()), test_device()).await;
-
-        let conn = state.db.lock().unwrap();
-        let (reported, updated_at): (String, i64) = conn
-            .query_row(
-                "SELECT state, updated_at FROM device_state WHERE device_id = 1",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+        assert!(
+            !apply_job_report(
+                &state,
+                2, // a different stand cannot finish someone else's job
+                1,
+                pb::job_report::Status::JobDone,
+                "",
             )
-            .unwrap();
-        assert_eq!(reported, "error"); // sticky until the device reports otherwise
-        assert!(updated_at >= unix_now() - 1);
+            .unwrap()
+        );
     }
 }
