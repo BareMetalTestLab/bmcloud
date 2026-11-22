@@ -47,6 +47,10 @@ async fn device_socket(state: AppState, device: AuthDevice, mut socket: WebSocke
             // Device frames — one binary frame in, one out.
             incoming = socket.recv() => {
                 let Some(Ok(msg)) = incoming else { break };
+                // Pings are answered by tungstenite itself; pongs are not ours to handle.
+                if matches!(msg, Message::Ping(_) | Message::Pong(_)) {
+                    continue;
+                }
                 // Tech debt (stage 1): blocking DB lock in async context — fix before stream frames ride this socket.
                 let Some(reply) = handle_message(&state, &device, msg) else {
                     break;
@@ -78,7 +82,7 @@ fn enqueue_pending_jobs(state: &AppState, device_id: i64, tx: &mpsc::Sender<Mess
 fn handle_message(state: &AppState, device: &AuthDevice, msg: Message) -> Option<Message> {
     let bytes = match msg {
         Message::Binary(bytes) => bytes,
-        Message::Close(_) => return None,
+        Message::Close(_) | Message::Ping(_) | Message::Pong(_) => return None,
         _ => return Some(encode(error("binary frames expected"))),
     };
 
@@ -126,6 +130,7 @@ fn handle_message(state: &AppState, device: &AuthDevice, msg: Message) -> Option
         },
         _ => error("unrecognized message"),
     };
+
     Some(encode(out))
 }
 
@@ -392,6 +397,20 @@ mod tests {
             .unwrap();
         assert_eq!(state_str, "busy");
         assert!(updated_at > unix_now() - 5);
+    }
+
+    #[test]
+    fn ping_and_pong_frames_are_control_frames() {
+        let state = setup();
+        assert!(
+            handle_message(
+                &state,
+                &device(),
+                Message::Ping(Bytes::from_static(b"keepalive")),
+            )
+            .is_none()
+        );
+        assert!(handle_message(&state, &device(), Message::Pong(Bytes::new())).is_none());
     }
 
     #[test]

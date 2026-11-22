@@ -3,6 +3,7 @@
 use bmcloud_server::pb::{self, DeviceMessage, ServerMessage};
 use bmcloud_server::state::AppState;
 
+use axum::body::Bytes;
 use axum::http::StatusCode;
 
 use futures_util::{SinkExt, StreamExt};
@@ -191,4 +192,40 @@ async fn job_is_pushed_reported_and_backlogged_over_ws() {
     }
     send_report(&mut stand, job2_id, pb::job_report::Status::JobDone).await;
     let _ = next_server_message(&mut stand).await; // ack
+}
+
+#[tokio::test]
+async fn ws_ping_is_answered_by_the_library_and_the_socket_survives() {
+    let (base, ws_url) = spawn_app().await;
+    let client = reqwest::Client::new();
+    let (_session, device_token) = register_login_device(&client, &base).await;
+    let mut stand = connect_stand(&ws_url, &device_token).await;
+
+    // The app never answers pings itself — tungstenite must do it.
+    stand
+        .send(WsMessage::Ping(Bytes::from_static(&[1, 2, 3])))
+        .await
+        .unwrap();
+    let pong = tokio::time::timeout(std::time::Duration::from_secs(3), stand.next())
+        .await
+        .expect("no pong within 3 s");
+    match pong.unwrap().unwrap() {
+        WsMessage::Pong(payload) => assert_eq!(&payload[..], &[1, 2, 3]),
+        other => panic!("expected a pong, got {other:?}"),
+    }
+
+    // Control frames must not break the protobuf exchange.
+    let mut buf = Vec::new();
+    DeviceMessage {
+        msg: Some(pb::device_message::Msg::Heartbeat(pb::Heartbeat {
+            state: pb::heartbeat::State::Online as i32,
+        })),
+    }
+    .encode(&mut buf)
+    .unwrap();
+    stand.send(WsMessage::Binary(buf.into())).await.unwrap();
+    match next_server_message(&mut stand).await.msg {
+        Some(pb::server_message::Msg::Ack(ack)) => assert_eq!(ack.for_kind, "heartbeat"),
+        other => panic!("expected an ack, got {other:?}"),
+    }
 }
