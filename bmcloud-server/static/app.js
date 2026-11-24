@@ -165,11 +165,10 @@ async function load() {
         nameTd.appendChild(makeNameSpan(d));
         tr.appendChild(nameTd);
 
-        for (const value of [d.state, timeAgo(d.updated_at)]) {
-            const td = document.createElement('td');
-            td.textContent = value;
-            tr.appendChild(td);
-        }
+        const stateTd = document.createElement('td');
+        stateTd.textContent = d.state;
+        stateTd.className = d.state;
+        tr.appendChild(stateTd);
         const actions = document.createElement('td');
         const del = document.createElement('button');
         del.textContent = '✕';
@@ -357,12 +356,6 @@ function renderMonitoring() {
         tr.appendChild(stateTd);
 
         tr.appendChild(makeWsCell(d));
-
-        const seenTd = document.createElement('td');
-        seenTd.textContent = timeAgo(d.updated_at);
-        seenTd.title = 'last heartbeat or job poll';
-        tr.appendChild(seenTd);
-
         tr.appendChild(makePeripheralsCell(d));
         tr.appendChild(makeLastJobCell(lastJob.get(d.id)));
         monBody.appendChild(tr);

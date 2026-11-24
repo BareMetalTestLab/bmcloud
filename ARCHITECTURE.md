@@ -53,7 +53,7 @@ carry the same emoji tags.
 
 | # | Channel | Who with whom | Protocol | What is carried |
 |---|---------|---------------|----------|-----------------|
-| 1 | **Control** | stand → server | one outgoing WSS connection | token, heartbeat and state, **the peripheral list**, commands: jobs, open/close a stream, blob transfers |
+| 1 | **Control** | stand → server | one outgoing WSS connection | token, **the peripheral list** (capabilities), commands: jobs, open/close a stream, blob transfers; liveness — WS ping/pong |
 | 2 | **Requests** | user and CI → server | HTTPS REST — stays forever | create a device, upload firmware, acquire/release, send/fetch data |
 | 3 | **Peripheral streams** | stand ↔ server ↔ consumer | inside the stand's WSS; for the consumer — a WS subscription or REST | UART/RTT/RS bytes, CAN frames, GPIO levels, events: registers, core dump |
 
@@ -71,7 +71,7 @@ Who gets reworked and who doesn't:
   ESP32, one auth path, reconnect-and-retry for free. The price is paid by
   the transfer design:
   - chunks of 8–16 KB, an ack window of a few chunks in flight;
-  - control frames (heartbeat, commands) always overtake bulk chunks in the
+  - control frames (WS pings, commands) always overtake bulk chunks in the
     send queue — on both ends;
   - `sha256` + size travel with the job; the stand verifies both **before**
     it starts flashing;
@@ -79,8 +79,8 @@ Who gets reworked and who doesn't:
     reused later for artifact uploads in the opposite direction.
 - **Transition period:** the device leg is WSS-only for control — job push
   (`Job` at creation and as a backlog on reconnect, at-least-once),
-  `JobReport` back, heartbeat state; the old REST job polling/report and
-  state endpoints are removed. The firmware download is the last REST piece
+  `JobReport` back, liveness — WS ping/pong (30 s of silence hangs up); the
+  old REST job polling/report and state endpoints are removed. The firmware download is the last REST piece
   on this leg, until blob transfers move it into the same socket.
 
 ## Diagram 1. Stand connection and the peripheral list from the device
@@ -101,8 +101,8 @@ sequenceDiagram
     S-->>B: 🔵 connection accepted
     B->>S: 🔵 capabilities — what I have:<br/>uart0, rs232_0, rs485_0, can0, gpio0..7, rtt0
     S->>S: store the device's peripheral list
-    B->>S: 🔵 heartbeat every 10 s + state (online/busy/error)
-    Note over B,S: heartbeat gone — after 30 s the server shows "offline"
+    B->>S: 🔵 WS ping every ~10 s (the server stack answers pong)
+    Note over B,S: 30 s of silence — the server hangs up, the device is offline
     U->>S: 🟢 open the device
     S-->>U: 🟢 online, the peripheral list, their state
 ```
@@ -177,9 +177,9 @@ changes:
 | GPIO / 24 V ports | set the output to 0/1 | read the input |
 | Power (keys) | on / off / power-cycle | state, current (if a sensor exists) |
 
-Busy rule: an open peripheral occupies the stand (busy).
-The second consumer gets "busy, please wait" — leases are described in
-"Common rules" below.
+Busy rule: an open peripheral occupies the stand — the second consumer
+gets "busy, please wait" (a 409 on the lease; leases are described in
+"Common rules" below).
 
 ### Events and artifacts: registers on a hardfault
 
@@ -364,7 +364,7 @@ it; it appears last and optionally.
 
 ### Common rules for all levels
 
-1. **Lease.** Opening a stream occupies the peripheral (stand → busy). The
+1. **Lease.** Opening a stream occupies the peripheral. The
    second consumer gets a 409. The lease lives as long as its heartbeat
    renews it; a dead runner frees itself by timer.
 2. **Cursor buffer.** The server keeps a ring buffer per stream — the last
@@ -443,7 +443,7 @@ Exact timings are local stand scenarios only (see "Load tests").
 | 2 | DMA on UART RX | 5 Mbit/s byte by byte ≈ 500k interrupts/s; TWAI has its own queue |
 | 3 | store-and-forward: a RAM/flash buffer with resend | WiFi flapping must not ruin a test |
 | 4 | one WSS connection, streams multiplexed | a separate TLS per peripheral is unaffordable |
-| 5 | blob transfers over the same WSS: chunks of 8–16 KB, an ack window, control frames overtake bulk, sha256 + size verified before flashing | one TLS context and one auth path on the ESP32; priority keeps the heartbeat alive during transfers |
+| 5 | blob transfers over the same WSS: chunks of 8–16 KB, an ack window, control frames overtake bulk, sha256 + size verified before flashing | one TLS context and one auth path on the ESP32; priority keeps the pings alive during transfers |
 | 6 | SPI expansion: MCP2518 (CAN FD), SC16IS752 (extra UART) | TWAI can't do FD, not enough pins |
 | 7 | an SPI slot for a W5500 on the board | optional Ethernet against WiFi jitter |
 

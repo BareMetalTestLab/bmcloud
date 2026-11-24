@@ -33,7 +33,9 @@ Goal: the server gains the ability to **push commands** to the stand, and
 streams flow both ways. The stand → server leg moves from REST polling to
 WSS (see ARCHITECTURE.md, "Three channels").
 
-- [x] `GET/WS /device/ws`: one outgoing WSS connection, heartbeat, capabilities
+- [x] `GET/WS /device/ws`: one outgoing WSS connection, capabilities;
+      liveness — WS ping/pong, online/offline = live socket; busy/error
+      exist only in the job context
 - [x] WS epoch, jobs: the server pushes `Job` over the socket (on upload and
       as a backlog on reconnect, at-least-once), the stand answers
       `JobReport` (FLASHING claims + refreshes the watchdog, DONE/FAILED
@@ -48,10 +50,10 @@ WSS (see ARCHITECTURE.md, "Three channels").
       chunks of 8–16 KB, an ack window, control frames overtake bulk chunks,
       sha256 + size verified by the stand before flashing. No firmware
       download over HTTPS — the stand speaks WSS only
-- [ ] Tech debt from the heartbeat era: `device_ws.rs` takes a blocking DB
-      mutex inside the async socket loop — fine for hello/heartbeat, must be
-      moved off the async context (spawn_blocking or a dedicated DB task)
-      before stream frames ride this connection
+- [ ] Tech debt: `device_ws.rs` takes a blocking DB mutex inside the async
+      socket loop — fine for capabilities/job reports, must be moved off
+      the async context (spawn_blocking or a dedicated DB task) before
+      stream frames ride this connection
 - [ ] PC agent (Linux, the same logic as the stand firmware): local
       `ttyUSB`, `socketcan`, TCP — into streams
 - [ ] Leases: acquire / release / timeout / 409 + Retry-After

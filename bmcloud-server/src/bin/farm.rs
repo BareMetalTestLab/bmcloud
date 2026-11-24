@@ -4,8 +4,6 @@ use futures_util::{SinkExt, StreamExt};
 
 use prost::Message as _;
 
-use rand::{RngExt, rng};
-
 use serde_json::json;
 
 use sha2::{Digest, Sha256};
@@ -82,7 +80,7 @@ async fn main() {
         });
     }
 
-    println!("farm is running: {COUNT} stands on WSS, heartbeat every 5 s");
+    println!("farm is running: {COUNT} stands on WSS, ping every 5 s");
     println!("open http://localhost:3000 and login {EMAIL} / {PASSWORD}");
     println!("Ctrl+C - to stop");
     tokio::signal::ctrl_c().await.unwrap();
@@ -112,24 +110,16 @@ async fn stand(i: usize, client: &reqwest::Client, token: &str) -> Result<(), St
     )
     .await?;
 
-    let states = [
-        pb::heartbeat::State::Online,
-        pb::heartbeat::State::Busy,
-        pb::heartbeat::State::Online,
-        pb::heartbeat::State::Error,
-    ];
     let mut ticker = interval(Duration::from_secs(5));
     ticker.tick().await; // the first tick fires immediately
     loop {
         tokio::select! {
             _ = ticker.tick() => {
-                let state = states[rng().random_range(0..states.len())];
-                send(&mut socket, DeviceMessage {
-                    msg: Some(pb::device_message::Msg::Heartbeat(pb::Heartbeat {
-                        state: state as i32,
-                    })),
-                })
-                .await?;
+                // Liveness: a WS ping; tungstenite on the server answers by itself.
+                socket
+                    .send(WsMessage::Ping(Vec::new().into()))
+                    .await
+                    .map_err(|e| e.to_string())?;
             }
             frame = socket.next() => {
                 let bytes = match frame {

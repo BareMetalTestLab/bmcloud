@@ -3,6 +3,7 @@ use rusqlite::Connection;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::sync::mpsc;
 
 /// Live socket entry: the handle guards against a zombie drop, `outbound` is the push queue.
@@ -15,19 +16,30 @@ pub struct WsSocket {
 
 static WS_HANDLE_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// How long a socket may stay silent before the server hangs up — liveness is
+/// proven only by incoming frames (WS pings from the stand), never by pushes.
+pub const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
 #[derive(Clone)]
 pub struct AppState {
     pub db: Arc<Mutex<Connection>>,
-    /// Device ids with a live WSS socket right now. The 30 s offline rule in
-    /// `devices` is the fallback; this map is the truth of the moment.
+    /// Device ids with a live WSS socket right now — the liveness truth
+    /// (no entry = offline).
     ws_devices: Arc<Mutex<HashMap<i64, WsSocket>>>,
+    /// Overridden with a tiny value by tests of the idle rule.
+    pub ws_idle_timeout: Duration,
 }
 
 impl AppState {
     pub fn new(conn: Connection) -> Self {
+        Self::new_with_ws_idle_timeout(conn, WS_IDLE_TIMEOUT)
+    }
+
+    pub fn new_with_ws_idle_timeout(conn: Connection, ws_idle_timeout: Duration) -> Self {
         AppState {
             db: Arc::new(Mutex::new(conn)),
             ws_devices: Arc::new(Mutex::new(HashMap::new())),
+            ws_idle_timeout,
         }
     }
 

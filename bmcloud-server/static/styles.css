@@ -137,10 +137,9 @@ td {
     border-bottom: 1px solid #2a2a4a;
 }
 
+/* Device liveness (live WSS socket or not) */
 .online  { color: #2ecc71; font-weight: bold; }
 .offline { color: var(--muted); }
-.error   { color: var(--accent); font-weight: bold; }
-.busy    { color: #f39c12; }
 
 /* Flash job statuses in the jobs table */
 .pending  { color: var(--muted); }

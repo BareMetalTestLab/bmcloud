@@ -19,11 +19,15 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 type Stand = WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 async fn spawn_app() -> (String, String) {
+    spawn_app_with_idle(std::time::Duration::from_secs(30)).await
+}
+
+async fn spawn_app_with_idle(idle: std::time::Duration) -> (String, String) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
 
     let conn = bmcloud_server::db::init_memory().unwrap();
-    let app = bmcloud_server::router(AppState::new(conn));
+    let app = bmcloud_server::router(AppState::new_with_ws_idle_timeout(conn, idle));
 
     tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
@@ -217,15 +221,53 @@ async fn ws_ping_is_answered_by_the_library_and_the_socket_survives() {
     // Control frames must not break the protobuf exchange.
     let mut buf = Vec::new();
     DeviceMessage {
-        msg: Some(pb::device_message::Msg::Heartbeat(pb::Heartbeat {
-            state: pb::heartbeat::State::Online as i32,
+        msg: Some(pb::device_message::Msg::Capabilities(pb::Capabilities {
+            protocol_version: 1,
+            firmware_version: "test".into(),
+            peripherals: vec!["uart0".into()],
         })),
     }
     .encode(&mut buf)
     .unwrap();
     stand.send(WsMessage::Binary(buf.into())).await.unwrap();
     match next_server_message(&mut stand).await.msg {
-        Some(pb::server_message::Msg::Ack(ack)) => assert_eq!(ack.for_kind, "heartbeat"),
+        Some(pb::server_message::Msg::Ack(ack)) => assert_eq!(ack.for_kind, "capabilities"),
         other => panic!("expected an ack, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn silent_stand_is_disconnected_after_the_idle_timeout() {
+    let (base, ws_url) = spawn_app_with_idle(std::time::Duration::from_millis(300)).await;
+    let client = reqwest::Client::new();
+    let (session, device_token) = register_login_device(&client, &base).await;
+    let mut stand = connect_stand(&ws_url, &device_token).await;
+
+    let devices: serde_json::Value = client
+        .get(format!("{base}/devices"))
+        .header("Authorization", format!("Bearer {session}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(devices[0]["state"], "online");
+
+    // Silence: no pings — the server hangs up and the device goes offline.
+    let closed = tokio::time::timeout(std::time::Duration::from_secs(2), stand.next())
+        .await
+        .expect("idle timeout did not close the socket");
+    assert!(closed.is_none() || closed.unwrap().is_err());
+
+    let devices: serde_json::Value = client
+        .get(format!("{base}/devices"))
+        .header("Authorization", format!("Bearer {session}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(devices[0]["state"], "offline");
 }

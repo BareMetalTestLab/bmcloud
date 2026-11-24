@@ -15,6 +15,7 @@ use prost::Message as _;
 use rusqlite::params;
 
 use tokio::sync::mpsc;
+use tokio::time::{Instant, sleep};
 
 /// Bounded push queue; full = the push is dropped, the job waits for reconnect.
 const WS_PUSH_QUEUE: usize = 32;
@@ -29,14 +30,19 @@ pub async fn device_ws_connect(
 
 async fn device_socket(state: AppState, device: AuthDevice, mut socket: WebSocket) {
     let (tx, mut rx) = mpsc::channel::<Message>(WS_PUSH_QUEUE);
-    // The live socket is the truth for monitoring; the 30 s offline rule is the fallback.
+    // The live socket is the liveness truth; the idle rule below kills dead ones.
     let handle = state.ws_connect(device.id, unix_now(), tx.clone());
     enqueue_pending_jobs(&state, device.id, &tx);
     // Dropped here: rx closes once a newer socket replaces this one, ending this loop.
     drop(tx);
 
+    // Reset by incoming frames only: pushes into a dead peer buffer silently.
+    let idle = sleep(state.ws_idle_timeout);
+    tokio::pin!(idle);
+
     loop {
         tokio::select! {
+            _ = &mut idle => break, // silence — the stand is gone
             // Server-initiated pushes (jobs now, stream commands later).
             frame = rx.recv() => {
                 let Some(frame) = frame else { break };
@@ -47,6 +53,7 @@ async fn device_socket(state: AppState, device: AuthDevice, mut socket: WebSocke
             // Device frames — one binary frame in, one out.
             incoming = socket.recv() => {
                 let Some(Ok(msg)) = incoming else { break };
+                idle.as_mut().reset(Instant::now() + state.ws_idle_timeout);
                 // Pings are answered by tungstenite itself; pongs are not ours to handle.
                 if matches!(msg, Message::Ping(_) | Message::Pong(_)) {
                     continue;
@@ -97,13 +104,8 @@ fn handle_message(state: &AppState, device: &AuthDevice, msg: Message) -> Option
                 eprintln!("device ws: capabilities store failed: {e}");
                 error("internal error")
             } else {
-                touch_heartbeat(state, device.id, None);
                 ack("capabilities")
             }
-        }
-        Some(pb::device_message::Msg::Heartbeat(beat)) => {
-            touch_heartbeat(state, device.id, heartbeat_state(beat.state()));
-            ack("heartbeat")
         }
         Some(pb::device_message::Msg::JobReport(report)) => match report.status() {
             pb::job_report::Status::JobUnspecified => error("unknown job status"),
@@ -115,11 +117,7 @@ fn handle_message(state: &AppState, device: &AuthDevice, msg: Message) -> Option
                     status,
                     &report.error,
                 ) {
-                    Ok(true) => {
-                        // A report is a live frame — refreshes the 30 s timer.
-                        touch_heartbeat(state, device.id, None);
-                        ack("job_report")
-                    }
+                    Ok(true) => ack("job_report"),
                     Ok(false) => error("job not found or already finished"),
                     Err(e) => {
                         eprintln!("device ws: job report failed: {e}");
@@ -132,15 +130,6 @@ fn handle_message(state: &AppState, device: &AuthDevice, msg: Message) -> Option
     };
 
     Some(encode(out))
-}
-
-fn heartbeat_state(state: pb::heartbeat::State) -> Option<&'static str> {
-    match state {
-        pb::heartbeat::State::Online => Some("online"),
-        pb::heartbeat::State::Busy => Some("busy"),
-        pb::heartbeat::State::Error => Some("error"),
-        _ => None,
-    }
 }
 
 fn ack(for_kind: &str) -> ServerMessage {
@@ -190,27 +179,6 @@ fn store_peripherals(
         )?;
     }
     tx.commit()
-}
-
-/// Any live message proves the device is there; an unknown state only refreshes updated_at.
-fn touch_heartbeat(state: &AppState, device_id: i64, new_state: Option<&str>) {
-    let db = state.db.lock().unwrap();
-    let result = match new_state {
-        Some(new_state) => db.execute(
-            "INSERT INTO device_state (device_id, state, updated_at) VALUES (?1, ?2, ?3)
-             ON CONFLICT(device_id) DO UPDATE
-             SET state = excluded.state, updated_at = excluded.updated_at",
-            params![device_id, new_state, unix_now()],
-        ),
-        None => db.execute(
-            "INSERT INTO device_state (device_id, state, updated_at) VALUES (?1, 'online', ?2)
-             ON CONFLICT(device_id) DO UPDATE SET updated_at = excluded.updated_at",
-            params![device_id, unix_now()],
-        ),
-    };
-    if let Err(e) = result {
-        eprintln!("device ws: heartbeat failed: {e}");
-    }
 }
 
 #[cfg(test)]
@@ -323,82 +291,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn heartbeat_carries_state() {
-        let state = setup();
-        {
-            let conn = state.db.lock().unwrap();
-            conn.execute(
-                "INSERT INTO device_state (device_id, state, updated_at) VALUES (1, 'busy', ?1)",
-                params![unix_now() - 20],
-            )
-            .unwrap();
-        }
-
-        let out = decode_reply(
-            handle_message(
-                &state,
-                &device(),
-                frame(DeviceMessage {
-                    msg: Some(pb::device_message::Msg::Heartbeat(pb::Heartbeat {
-                        state: pb::heartbeat::State::Error as i32,
-                    })),
-                }),
-            )
-            .unwrap(),
-        );
-        match out.msg {
-            Some(pb::server_message::Msg::Ack(ack)) => assert_eq!(ack.for_kind, "heartbeat"),
-            other => panic!("expected an ack, got {other:?}"),
-        }
-
-        let conn = state.db.lock().unwrap();
-        let (state_str, updated_at): (String, i64) = conn
-            .query_row(
-                "SELECT state, updated_at FROM device_state WHERE device_id = 1",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!(state_str, "error");
-        assert!(updated_at > unix_now() - 5);
-    }
-
-    #[test]
-    fn heartbeat_without_state_only_refreshes() {
-        let state = setup();
-        {
-            let conn = state.db.lock().unwrap();
-            conn.execute(
-                "INSERT INTO device_state (device_id, state, updated_at) VALUES (1, 'busy', ?1)",
-                params![unix_now() - 20],
-            )
-            .unwrap();
-        }
-
-        handle_message(
-            &state,
-            &device(),
-            frame(DeviceMessage {
-                msg: Some(pb::device_message::Msg::Heartbeat(pb::Heartbeat {
-                    state: pb::heartbeat::State::Unspecified as i32,
-                })),
-            }),
-        )
-        .unwrap();
-
-        let conn = state.db.lock().unwrap();
-        let (state_str, updated_at): (String, i64) = conn
-            .query_row(
-                "SELECT state, updated_at FROM device_state WHERE device_id = 1",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!(state_str, "busy");
-        assert!(updated_at > unix_now() - 5);
-    }
-
     #[test]
     fn ping_and_pong_frames_are_control_frames() {
         let state = setup();
@@ -497,7 +389,7 @@ mod tests {
     }
 
     #[test]
-    fn flashing_report_claims_a_pending_job_and_pings() {
+    fn flashing_report_claims_a_pending_job() {
         let state = setup();
         {
             let conn = state.db.lock().unwrap();
@@ -514,18 +406,7 @@ mod tests {
             .unwrap(),
         );
         expect_ack(out, "job_report");
-
-        let conn = state.db.lock().unwrap();
-        assert_eq!(job_status(&conn).0, "flashing");
-        // the report is a live frame: the 30 s timer got refreshed
-        let updated_at: i64 = conn
-            .query_row(
-                "SELECT updated_at FROM device_state WHERE device_id = 1",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert!(updated_at > unix_now() - 5);
+        assert_eq!(job_status(&state.db.lock().unwrap()).0, "flashing");
     }
 
     #[test]
