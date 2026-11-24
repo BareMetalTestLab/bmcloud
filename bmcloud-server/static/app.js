@@ -4,8 +4,6 @@ const emailInput = document.getElementById('email');
 const passwordInput = document.getElementById('password');
 const authMsg = document.getElementById('auth-msg');
 const msg = document.getElementById('msg');
-const table = document.getElementById('devices');
-const tbody = document.getElementById('devices-body');
 const newDeviceInput = document.getElementById('new-device-name');
 const addDeviceBtn = document.getElementById('add-device-btn');
 const newTokenBox = document.getElementById('new-token');
@@ -37,6 +35,11 @@ async function api(path, method, body) {
         headers,
         body: body === undefined ? undefined : JSON.stringify(body)
     });
+}
+
+function setMsg(text) {
+    msg.textContent = text;
+    msg.hidden = text === '';
 }
 
 function authError(text) {
@@ -88,7 +91,7 @@ async function poll() {
         await loadJobs();
         renderMonitoring();
     } catch (e) {
-        msg.textContent = 'Server unreachable';
+        setMsg('Server unreachable');
     }
     pollTimer = setTimeout(poll, 5000); // schedule the next poll only after this one finishes
 }
@@ -96,6 +99,7 @@ async function poll() {
 function enter() {
     passwordInput.value = '';
     authSection.hidden = true;
+    document.getElementById('logout-btn').hidden = false;
     panelSection.hidden = false;
     monPanel.hidden = false;
     jobsPanel.hidden = false;
@@ -104,18 +108,17 @@ function enter() {
 
 async function doLogout() {
     await api('/logout', 'POST');
+    document.getElementById('logout-btn').hidden = true;
     authSection.hidden = false;
     panelSection.hidden = true;
     monPanel.hidden = true;
     monSummary.textContent = '';
     monBody.replaceChildren();
     jobsPanel.hidden = true;
-    table.hidden = true;
-    tbody.replaceChildren();
     jobsTable.hidden = true;
     jobsBody.replaceChildren();
     newTokenBox.hidden = true;
-    msg.textContent = '';
+    setMsg('');
     jobsMsg.textContent = '';
     firmwareFileInput.value = '';
     renderFileName();
@@ -137,7 +140,7 @@ function timeAgo(unixSec) {
 }
 
 async function load() {
-    if (editing !== null) return; // do not re-render the device table while renaming
+    if (editing !== null) return; // do not refresh devices while a rename is active
     const resp = await api('/devices', 'GET');
     if (resp.status === 401) {
         authSection.hidden = false;
@@ -150,35 +153,6 @@ async function load() {
     const devices = await resp.json();
     devicesById = new Map(devices.map((d) => [d.id, d]));
     renderDeviceSelect(devices);
-    msg.textContent = devices.length === 0 ? 'No devices yet' : '';
-    table.hidden = false;
-    tbody.replaceChildren();
-    for (const d of devices) {
-        const tr = document.createElement('tr');
-        tr.className = d.state;
-
-        const idTd = document.createElement('td');
-        idTd.textContent = d.id;
-        tr.appendChild(idTd);
-
-        const nameTd = document.createElement('td');
-        nameTd.appendChild(makeNameSpan(d));
-        tr.appendChild(nameTd);
-
-        const stateTd = document.createElement('td');
-        stateTd.textContent = d.state;
-        stateTd.className = d.state;
-        tr.appendChild(stateTd);
-        const actions = document.createElement('td');
-        const del = document.createElement('button');
-        del.textContent = '✕';
-        del.title = 'delete device';
-        del.className = 'device-del';
-        del.addEventListener('click', () => deleteDevice(d.id, del));
-        actions.appendChild(del);
-        tr.appendChild(actions);
-        tbody.appendChild(tr);
-    }
 }
 
 function makeNameSpan(d) {
@@ -225,10 +199,10 @@ function finishRename(id, oldName, input) {
     input.replaceWith(makeNameSpan({ id, name: newName }));
     api('/device/' + id, 'PATCH', { name: newName })
         .then((resp) => {
-            msg.textContent = resp.status === 204 ? '' : 'Failed to rename device ' + id;
+            setMsg(resp.status === 204 ? '' : 'Failed to rename device ' + id);
         })
         .catch(() => {
-            msg.textContent = 'Server unreachable';
+            setMsg('Server unreachable');
         });
 }
 
@@ -237,14 +211,15 @@ async function deleteDevice(id, btn) {
     try {
         const resp = await api('/device/' + id, 'DELETE');
         if (resp.status === 204) {
-            msg.textContent = '';
+            setMsg('');
             await load();
             await loadJobs();
+            renderMonitoring();
             return;
         }
-        msg.textContent = 'Failed to delete device ' + id;
+        setMsg('Failed to delete device ' + id);
     } catch (e) {
-        msg.textContent = 'Server unreachable';
+        setMsg('Server unreachable');
     } finally {
         btn.disabled = false;
     }
@@ -253,7 +228,7 @@ async function deleteDevice(id, btn) {
 async function createDevice() {
     const name = newDeviceInput.value.trim();
     if (name === '') {
-        msg.textContent = 'Enter a device name';
+        setMsg('Enter a device name');
         newDeviceInput.focus();
         return;
     }
@@ -262,7 +237,7 @@ async function createDevice() {
         const resp = await api('/devices', 'POST', { name });
         if (resp.status === 201) {
             const body = await resp.json(); // { device, token } - the token is never shown again
-            msg.textContent = '';
+            setMsg('');
             newDeviceInput.value = '';
             newTokenName.textContent = body.device.name;
             newTokenValue.textContent = body.token;
@@ -271,9 +246,9 @@ async function createDevice() {
             return;
         }
         const err = await resp.json().catch(() => null);
-        msg.textContent = err ? err.error : 'Failed to create device';
+        setMsg(err ? err.error : 'Failed to create device');
     } catch (e) {
-        msg.textContent = 'Server unreachable';
+        setMsg('Server unreachable');
     } finally {
         addDeviceBtn.disabled = false;
     }
@@ -325,16 +300,15 @@ async function loadJobs() {
 // The monitoring view is derived from the same polls as the CRUD tables:
 // devicesById (the latest /devices) and lastJobs (the latest /jobs).
 function renderMonitoring() {
+    if (editing !== null) return; // do not rebuild the table while a rename is active
     const devices = [...devicesById.values()];
     if (devices.length === 0) {
         monSummary.textContent = 'No devices yet';
         monBody.replaceChildren();
         return;
     }
-    const online = devices.filter((d) => d.state !== 'offline').length;
-    const sockets = devices.filter((d) => d.ws_connected_since !== null).length;
-    monSummary.textContent = online + '/' + devices.length + ' online · ' +
-        sockets + ' ws socket' + (sockets === 1 ? '' : 's') + ' live';
+    const online = devices.filter((d) => d.ws_connected_since !== null).length;
+    monSummary.textContent = online + '/' + devices.length + ' online';
 
     // jobs come newest first - the first one per device is its last job
     const lastJob = new Map();
@@ -347,7 +321,7 @@ function renderMonitoring() {
         const tr = document.createElement('tr');
 
         const nameTd = document.createElement('td');
-        nameTd.textContent = d.name;
+        nameTd.appendChild(makeNameSpan(d));
         tr.appendChild(nameTd);
 
         const stateTd = document.createElement('td');
@@ -355,21 +329,36 @@ function renderMonitoring() {
         stateTd.className = d.state;
         tr.appendChild(stateTd);
 
-        tr.appendChild(makeWsCell(d));
+        tr.appendChild(makeSeenCell(d));
         tr.appendChild(makePeripheralsCell(d));
         tr.appendChild(makeLastJobCell(lastJob.get(d.id)));
+        tr.appendChild(makeDeleteCell(d));
         monBody.appendChild(tr);
     }
 }
 
-function makeWsCell(d) {
+// Online shows no time; offline shows when the socket last dropped.
+function makeSeenCell(d) {
     const td = document.createElement('td');
-    const dot = document.createElement('span');
-    dot.className = 'ws-dot ' + (d.ws_connected_since === null ? 'off' : 'on');
-    td.appendChild(dot);
-    td.appendChild(document.createTextNode(
-        d.ws_connected_since === null ? ' closed' : ' ' + timeAgo(d.ws_connected_since)
-    ));
+    if (d.ws_connected_since !== null) {
+        const dot = document.createElement('span');
+        dot.className = 'ws-dot on';
+        td.title = 'socket live since ' + timeAgo(d.ws_connected_since);
+        td.appendChild(dot);
+        return td;
+    }
+    td.textContent = d.last_seen === null ? '—' : timeAgo(d.last_seen);
+    return td;
+}
+
+function makeDeleteCell(d) {
+    const td = document.createElement('td');
+    const del = document.createElement('button');
+    del.textContent = '✕';
+    del.title = 'delete device';
+    del.className = 'device-del';
+    del.addEventListener('click', () => deleteDevice(d.id, del));
+    td.appendChild(del);
     return td;
 }
 
@@ -507,9 +496,9 @@ async function createApiToken() {
             apiTokenBox.hidden = false;
             return;
         }
-        msg.textContent = 'Failed to generate API token';
+        setMsg('Failed to generate API token');
     } catch (e) {
-        msg.textContent = 'Server unreachable';
+        setMsg('Server unreachable');
     } finally {
         apiTokenBtn.disabled = false;
     }

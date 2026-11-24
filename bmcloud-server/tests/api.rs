@@ -167,7 +167,7 @@ async fn root_returns_dashboard_html() {
             .starts_with("text/html")
     );
     let body = response.text().await.unwrap();
-    assert!(body.contains("My devices"));
+    assert!(body.contains("Account and devices"));
     assert!(body.contains("app.js"));
 }
 

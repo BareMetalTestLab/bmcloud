@@ -26,6 +26,8 @@ pub struct AppState {
     /// Device ids with a live WSS socket right now — the liveness truth
     /// (no entry = offline).
     ws_devices: Arc<Mutex<HashMap<i64, WsSocket>>>,
+    /// When a device's socket last dropped (in-memory: a restart forgets it).
+    ws_last_seen: Arc<Mutex<HashMap<i64, i64>>>,
     /// Overridden with a tiny value by tests of the idle rule.
     pub ws_idle_timeout: Duration,
 }
@@ -39,6 +41,7 @@ impl AppState {
         AppState {
             db: Arc::new(Mutex::new(conn)),
             ws_devices: Arc::new(Mutex::new(HashMap::new())),
+            ws_last_seen: Arc::new(Mutex::new(HashMap::new())),
             ws_idle_timeout,
         }
     }
@@ -64,7 +67,7 @@ impl AppState {
     }
 
     /// Called when the socket loop ends; a stale handle (this socket was
-    /// replaced by a newer one) leaves the map alone.
+    /// replaced by a newer one) leaves the maps alone.
     pub fn ws_disconnect(&self, device_id: i64, handle: u64) {
         let mut sockets = self.ws_devices.lock().unwrap();
         if sockets
@@ -72,7 +75,17 @@ impl AppState {
             .is_some_and(|socket| socket.handle == handle)
         {
             sockets.remove(&device_id);
+            self.ws_last_seen
+                .lock()
+                .unwrap()
+                .insert(device_id, crate::auth::unix_now());
         }
+    }
+
+    /// Drop every trace of the device (on delete); the dropped sender ends its live socket loop.
+    pub fn ws_forget(&self, device_id: i64) {
+        self.ws_devices.lock().unwrap().remove(&device_id);
+        self.ws_last_seen.lock().unwrap().remove(&device_id);
     }
 
     /// When the device's live socket connected, if there is one.
@@ -82,6 +95,14 @@ impl AppState {
             .unwrap()
             .get(&device_id)
             .map(|socket| socket.connected_at)
+    }
+
+    /// When the device's socket dropped; None while online or never seen.
+    pub fn ws_last_seen(&self, device_id: i64) -> Option<i64> {
+        if self.ws_connected_since(device_id).is_some() {
+            return None;
+        }
+        self.ws_last_seen.lock().unwrap().get(&device_id).copied()
     }
 
     /// False = no socket or its queue is full; the caller keeps the state (a job stays pending).
@@ -108,12 +129,15 @@ mod tests {
         let state = AppState::new(rusqlite::Connection::open_in_memory().unwrap());
         let (tx, _rx) = socket();
         assert_eq!(state.ws_connected_since(1), None);
+        assert_eq!(state.ws_last_seen(1), None); // never connected
 
         let handle = state.ws_connect(1, 100, tx);
         assert_eq!(state.ws_connected_since(1), Some(100));
+        assert_eq!(state.ws_last_seen(1), None); // online — no "last seen"
 
         state.ws_disconnect(1, handle);
         assert_eq!(state.ws_connected_since(1), None);
+        assert!(state.ws_last_seen(1).is_some());
     }
 
     #[test]
@@ -127,9 +151,11 @@ mod tests {
 
         state.ws_disconnect(1, old); // the zombie socket finally drops
         assert_eq!(state.ws_connected_since(1), Some(200));
+        assert_eq!(state.ws_last_seen(1), None); // still online via the new socket
 
         state.ws_disconnect(1, new);
         assert_eq!(state.ws_connected_since(1), None);
+        assert!(state.ws_last_seen(1).is_some());
     }
 
     #[test]
@@ -139,6 +165,19 @@ mod tests {
         state.ws_connect(1, 100, tx);
         state.ws_disconnect(99, 1); // wrong id, valid handle shape
         assert_eq!(state.ws_connected_since(1), Some(100));
+        assert_eq!(state.ws_last_seen(1), None);
+    }
+
+    #[test]
+    fn forget_erases_the_last_seen_trace() {
+        let state = AppState::new(rusqlite::Connection::open_in_memory().unwrap());
+        let (tx, _rx) = socket();
+        let handle = state.ws_connect(1, 100, tx);
+        state.ws_disconnect(1, handle);
+        assert!(state.ws_last_seen(1).is_some());
+
+        state.ws_forget(1);
+        assert_eq!(state.ws_last_seen(1), None);
     }
 
     #[test]

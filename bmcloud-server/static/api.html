@@ -81,9 +81,11 @@ GET /me  with "Authorization: Bearer bm_9f3a…"  → 200</pre>
             <p>All your devices with reported peripherals. Liveness is the live WSS socket
                 kept warm by WS pings: <code>state</code> is online/offline,
                 <code>ws_connected_since</code> — unix secs of the current connection, null when
-                there is none (the server hangs up after 30 s of silence).</p>
+                there is none (the server hangs up after 30 s of silence);
+                <code>last_seen</code> — unix secs of the socket drop, null while online
+                (in-memory: a server restart forgets it).</p>
             <pre>200 → [ { "id": 1, "name": "blackmagic-c5", "state": "online",
-          "peripherals": ["can0", "uart0"], "ws_connected_since": 1759999980 } ]</pre>
+          "peripherals": ["can0", "uart0"], "ws_connected_since": 1759999980, "last_seen": null } ]</pre>
         </div>
 
         <div class="endpoint">
@@ -113,7 +115,7 @@ GET /me  with "Authorization: Bearer bm_9f3a…"  → 200</pre>
         <div class="endpoint">
             <p class="ep-head"><span class="method m-get">GET</span><code>/device/{id}/state</code> <span class="auth-tag">user</span></p>
             <pre>200 → { "id": 1, "name": "blackmagic-c5", "state": "offline",
-          "peripherals": ["can0", "uart0"], "ws_connected_since": null }
+          "peripherals": ["can0", "uart0"], "ws_connected_since": null, "last_seen": 1760000120 }
 404 unknown or foreign device</pre>
         </div>
 

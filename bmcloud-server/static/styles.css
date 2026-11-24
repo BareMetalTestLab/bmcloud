@@ -214,10 +214,6 @@ td {
     box-shadow: 0 0 6px #2ecc71;
 }
 
-.ws-dot.off {
-    background: #333;
-    border: 1px solid var(--border);
-}
 
 .peri {
     display: inline-block;
@@ -279,7 +275,12 @@ td.muted { color: var(--muted); }
     max-width: var(--column);
     margin: 0 auto 1.5rem;
     display: flex;
+    align-items: center;
     gap: 0.5rem;
+}
+
+.tabs #logout-btn {
+    margin-left: auto;
 }
 
 a.tab {

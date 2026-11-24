@@ -37,6 +37,8 @@ pub struct DeviceResponse {
     peripherals: Vec<String>,
     /// Unix secs when the live WSS socket connected, null when there is none.
     ws_connected_since: Option<i64>,
+    /// Unix secs when the socket dropped; null while online or never seen.
+    last_seen: Option<i64>,
 }
 
 fn liveness(connected_since: Option<i64>) -> String {
@@ -109,6 +111,7 @@ pub async fn device_create(
                 state: "offline".to_string(),
                 peripherals: Vec::new(),
                 ws_connected_since: None,
+                last_seen: None,
             },
             token,
         }),
@@ -150,6 +153,7 @@ pub async fn device_list(
                 state: liveness(state.ws_connected_since(id)),
                 peripherals: by_device.remove(&id).unwrap_or_default(),
                 ws_connected_since: state.ws_connected_since(id),
+                last_seen: state.ws_last_seen(id),
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -186,6 +190,7 @@ pub async fn device_get_state(
         state: liveness(state.ws_connected_since(device_id)),
         peripherals,
         ws_connected_since: state.ws_connected_since(device_id),
+        last_seen: state.ws_last_seen(device_id),
     }))
 }
 
@@ -231,6 +236,7 @@ pub async fn device_delete(
     if deleted == 0 {
         return Err(AppError::NotFound);
     }
+    state.ws_forget(device_id);
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -293,5 +299,6 @@ mod tests {
         let devices = device_list(State(state), auth_user()).await.unwrap();
         assert_eq!(devices.0[0].state, "offline");
         assert_eq!(devices.0[0].ws_connected_since, None);
+        assert!(devices.0[0].last_seen.is_some()); // when it was last online
     }
 }

@@ -12,6 +12,7 @@
     <nav class="tabs">
         <a class="tab active" href="/">Dashboard</a>
         <a class="tab" href="/api.html">API</a>
+        <button id="logout-btn" hidden>Logout</button>
     </nav>
 
     <section id="auth">
@@ -26,10 +27,7 @@
     </section>
 
     <section id="panel" hidden>
-        <h2>My devices</h2>
-        <p>
-            <button id="logout-btn">Logout</button>
-        </p>
+        <h2>Account and devices</h2>
         <p>
             <button id="api-token-btn">Generate API token</button>
         </p>
@@ -53,18 +51,7 @@
                 <span id="copy-msg"></span>
             </p>
         </div>
-        <p id="msg"></p>
-        <table id="devices" hidden>
-            <thead>
-                <tr>
-                    <th>id</th>
-                    <th>name</th>
-                    <th>state</th>
-                    <th></th>
-                </tr>
-            </thead>
-            <tbody id="devices-body"></tbody>
-        </table>
+        <p id="msg" hidden></p>
     </section>
 
     <section id="monitoring-panel" hidden>
@@ -75,9 +62,10 @@
                 <tr>
                     <th>device</th>
                     <th>state</th>
-                    <th>ws</th>
+                    <th>last seen</th>
                     <th>peripherals</th>
                     <th>last job</th>
+                    <th></th>
                 </tr>
             </thead>
             <tbody id="mon-body"></tbody>
