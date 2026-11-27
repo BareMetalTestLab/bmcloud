@@ -282,7 +282,7 @@ mod tests {
         assert_eq!(devices.0[0].state, "offline");
         assert_eq!(devices.0[0].ws_connected_since, None);
 
-        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let (tx, _rx) = tokio::sync::mpsc::channel::<crate::state::Outbound>(1);
         let handle = state.ws_connect(1, unix_now(), tx);
         let devices = device_list(State(state.clone()), auth_user())
             .await

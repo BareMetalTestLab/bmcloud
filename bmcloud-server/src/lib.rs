@@ -23,7 +23,7 @@ use axum::{
 
 use devices::{device_create, device_delete, device_get_state, device_list, device_rename};
 
-use firmwares::{device_download_firmware, list_jobs, upload_firmware_and_create_job};
+use firmwares::{list_jobs, upload_firmware_and_create_job};
 
 use streams::{
     device_stream_in, device_stream_out, stream_close, stream_open, stream_read, stream_write,
@@ -48,7 +48,6 @@ pub fn router(state: AppState) -> Router {
         .route("/device/{id}", delete(device_delete).patch(device_rename))
         .route("/device/{id}/state", get(device_get_state))
         .route("/device/{id}/flash", post(upload_firmware_and_create_job))
-        .route("/device/firmware/{id}", get(device_download_firmware))
         .route("/device/ws", get(device_ws_connect))
         .route("/devices/{id}/streams", post(stream_open))
         .route("/streams/{id}", delete(stream_close))

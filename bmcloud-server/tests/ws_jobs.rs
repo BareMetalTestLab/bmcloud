@@ -68,6 +68,17 @@ async fn register_login_device(client: &reqwest::Client, base: &str) -> (String,
     (session, device_token)
 }
 
+async fn try_connect(ws_url: &str, token: &str) -> Result<Stand, String> {
+    let mut request = ws_url.into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert("Authorization", format!("Bearer {token}").parse().unwrap());
+    tokio_tungstenite::connect_async(request)
+        .await
+        .map(|(stream, _)| stream)
+        .map_err(|e| e.to_string())
+}
+
 async fn connect_stand(ws_url: &str, device_token: &str) -> Stand {
     let mut request = ws_url.into_client_request().unwrap();
     request.headers_mut().insert(
@@ -121,6 +132,57 @@ async fn send_report(stand: &mut Stand, job_id: u64, status: pb::job_report::Sta
     stand.send(WsMessage::Binary(buf.into())).await.unwrap();
 }
 
+/// Collects the transfer that follows a Job push: acks every chunk, asserts
+/// the chunk order, returns (bytes, sha256 from the Begin frame).
+async fn receive_firmware(stand: &mut Stand) -> (Vec<u8>, Vec<u8>) {
+    match next_server_message(stand).await.msg {
+        Some(pb::server_message::Msg::TransferBegin(t)) => {
+            collect_chunks(stand, t.transfer_id, t.sha256, Vec::new()).await
+        }
+        other => panic!("expected a transfer begin, got {other:?}"),
+    }
+}
+
+async fn collect_chunks(
+    stand: &mut Stand,
+    transfer_id: u32,
+    sha256: Vec<u8>,
+    mut received: Vec<u8>,
+) -> (Vec<u8>, Vec<u8>) {
+    loop {
+        match next_server_message(stand).await.msg {
+            Some(pb::server_message::Msg::TransferChunk(c)) => {
+                assert_eq!(c.transfer_id, transfer_id);
+                assert_eq!(
+                    c.offset,
+                    received.len() as u64,
+                    "chunks must arrive in order"
+                );
+                received.extend_from_slice(&c.data);
+                send_transfer_ack(stand, transfer_id, received.len() as u64).await;
+            }
+            Some(pb::server_message::Msg::TransferEnd(e)) => {
+                assert_eq!(e.transfer_id, transfer_id);
+                return (received, sha256);
+            }
+            other => panic!("expected transfer frames, got {other:?}"),
+        }
+    }
+}
+
+async fn send_transfer_ack(stand: &mut Stand, transfer_id: u32, received_bytes: u64) {
+    let mut buf = Vec::new();
+    DeviceMessage {
+        msg: Some(pb::device_message::Msg::TransferAck(pb::TransferAck {
+            transfer_id,
+            received_bytes,
+        })),
+    }
+    .encode(&mut buf)
+    .unwrap();
+    stand.send(WsMessage::Binary(buf.into())).await.unwrap();
+}
+
 #[tokio::test]
 async fn job_is_pushed_reported_and_backlogged_over_ws() {
     let (base, ws_url) = spawn_app().await;
@@ -139,9 +201,10 @@ async fn job_is_pushed_reported_and_backlogged_over_ws() {
     let device_id = devices[0]["id"].as_i64().unwrap();
 
     // 1. The stand connects and gets its job pushed the moment the owner
-    //    uploads firmware — no polling involved.
+    //    uploads firmware — no polling involved. 300 KB crosses the ack
+    //    window, so the tail rides on transfer acks.
     let mut stand = connect_stand(&ws_url, &device_token).await;
-    let firmware: Vec<u8> = (0..2048).map(|i| (i % 251) as u8).collect();
+    let firmware: Vec<u8> = (0..300 * 1024).map(|i| (i % 251) as u8).collect();
     let flash = upload_firmware(&client, &base, &session, device_id, firmware.clone()).await;
     let job_id = flash["job_id"].as_i64().unwrap() as u64;
 
@@ -154,14 +217,20 @@ async fn job_is_pushed_reported_and_backlogged_over_ws() {
                 fw.firmware_id,
                 flash["firmware_id"].as_i64().unwrap() as u64
             );
-            assert_eq!(fw.size, 2048);
+            assert_eq!(fw.size, 300 * 1024);
             use sha2::Digest as _;
             assert_eq!(&fw.sha256[..], &sha2::Sha256::digest(&firmware)[..]);
         }
         other => panic!("expected a job push, got {other:?}"),
     }
 
-    // 2. FLASHING claims it, DONE finishes it — both acked.
+    // 2. The firmware rides the same socket as chunked transfer frames.
+    let (bytes, begin_sha) = receive_firmware(&mut stand).await;
+    use sha2::Digest as _;
+    assert_eq!(bytes, firmware);
+    assert_eq!(&begin_sha[..], &sha2::Sha256::digest(&firmware)[..]);
+
+    // 3. FLASHING claims it, DONE finishes it — both acked.
     send_report(&mut stand, job_id, pb::job_report::Status::JobFlashing).await;
     match next_server_message(&mut stand).await.msg {
         Some(pb::server_message::Msg::Ack(ack)) => assert_eq!(ack.for_kind, "job_report"),
@@ -184,7 +253,7 @@ async fn job_is_pushed_reported_and_backlogged_over_ws() {
         .unwrap();
     assert_eq!(jobs[0]["status"], "done");
 
-    // 3. A job queued while the stand was away rides the reconnect backlog.
+    // 4. A job queued while the stand was away rides the reconnect backlog.
     stand.close(None).await.unwrap();
     let flash2 = upload_firmware(&client, &base, &session, device_id, vec![1, 2, 3]).await;
     let job2_id = flash2["job_id"].as_i64().unwrap() as u64;
@@ -194,7 +263,60 @@ async fn job_is_pushed_reported_and_backlogged_over_ws() {
         Some(pb::server_message::Msg::Job(job)) => assert_eq!(job.job_id, job2_id),
         other => panic!("expected the backlog push, got {other:?}"),
     }
+    let (bytes2, _) = receive_firmware(&mut stand).await;
+    assert_eq!(bytes2, vec![1, 2, 3]);
     send_report(&mut stand, job2_id, pb::job_report::Status::JobDone).await;
+    let _ = next_server_message(&mut stand).await; // ack
+}
+
+#[tokio::test]
+async fn interrupted_transfer_restarts_from_byte_zero() {
+    let (base, ws_url) = spawn_app().await;
+    let client = reqwest::Client::new();
+    let (session, device_token) = register_login_device(&client, &base).await;
+    let devices: serde_json::Value = client
+        .get(format!("{base}/devices"))
+        .header("Authorization", format!("Bearer {session}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let device_id = devices[0]["id"].as_i64().unwrap();
+
+    let mut stand = connect_stand(&ws_url, &device_token).await;
+    let firmware: Vec<u8> = (0..40 * 1024).map(|i| (i % 199) as u8).collect();
+    let flash = upload_firmware(&client, &base, &session, device_id, firmware.clone()).await;
+    let job_id = flash["job_id"].as_i64().unwrap() as u64;
+
+    match next_server_message(&mut stand).await.msg {
+        Some(pb::server_message::Msg::Job(job)) => assert_eq!(job.job_id, job_id),
+        other => panic!("expected a job push, got {other:?}"),
+    }
+    match next_server_message(&mut stand).await.msg {
+        Some(pb::server_message::Msg::TransferBegin(t)) => {
+            assert_eq!(t.total_size, 40 * 1024)
+        }
+        other => panic!("expected a transfer begin, got {other:?}"),
+    }
+    match next_server_message(&mut stand).await.msg {
+        // the first chunk arrived; the stand dies without a single ack
+        Some(pb::server_message::Msg::TransferChunk(c)) => assert_eq!(c.offset, 0),
+        other => panic!("expected the first chunk, got {other:?}"),
+    }
+    stand.close(None).await.unwrap();
+
+    // No FLASHING was reported → the job is still pending and the whole
+    // transfer comes again from byte 0 after the reconnect.
+    let mut stand = connect_stand(&ws_url, &device_token).await;
+    match next_server_message(&mut stand).await.msg {
+        Some(pb::server_message::Msg::Job(job)) => assert_eq!(job.job_id, job_id),
+        other => panic!("expected the backlog push, got {other:?}"),
+    }
+    let (bytes, _) = receive_firmware(&mut stand).await;
+    assert_eq!(bytes, firmware);
+    send_report(&mut stand, job_id, pb::job_report::Status::JobDone).await;
     let _ = next_server_message(&mut stand).await; // ack
 }
 
@@ -270,4 +392,33 @@ async fn silent_stand_is_disconnected_after_the_idle_timeout() {
         .await
         .unwrap();
     assert_eq!(devices[0]["state"], "offline");
+}
+
+#[tokio::test]
+async fn ws_connect_rejects_non_device_tokens() {
+    let (base, ws_url) = spawn_app().await;
+    let client = reqwest::Client::new();
+    let (session, device_token) = register_login_device(&client, &base).await;
+
+    assert!(try_connect(&ws_url, "not-a-real-token").await.is_err());
+    assert!(try_connect(&ws_url, &session).await.is_err()); // a session token is not a device token
+
+    // a deleted device's token stops working
+    let devices: serde_json::Value = client
+        .get(format!("{base}/devices"))
+        .header("Authorization", format!("Bearer {session}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let device_id = devices[0]["id"].as_i64().unwrap();
+    client
+        .delete(format!("{base}/device/{device_id}"))
+        .header("Authorization", format!("Bearer {session}"))
+        .send()
+        .await
+        .unwrap();
+    assert!(try_connect(&ws_url, &device_token).await.is_err());
 }

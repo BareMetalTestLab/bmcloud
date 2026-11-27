@@ -12,9 +12,9 @@ protocols or the CI-facing API — read them first.
 |------|----------------|
 | `bmcloud-server/src/users.rs`, `auth.rs` | accounts, sessions, api tokens, `AuthUser` / `AuthDevice` extractors |
 | `bmcloud-server/src/devices.rs` | device CRUD; liveness = live WSS socket (online/offline) |
-| `bmcloud-server/src/firmwares.rs` | firmware storage + REST download, flash jobs: WSS `Job` push + `JobReport` only; a `flashing` job with no report for 10 min fails |
+| `bmcloud-server/src/firmwares.rs` | firmware storage, flash jobs: WSS `Job` push + firmware transfer + `JobReport`; a `flashing` job with no report for 10 min fails |
 | `bmcloud-server/src/streams.rs` | data-plane REST era: streams, seq cursors, `out_pending`, hex-encoded chunks |
-| `bmcloud-server/src/device_ws.rs` | device WSS channel: binary protobuf frames — capabilities, job push, `JobReport`; liveness — WS ping + 30 s idle hang-up |
+| `bmcloud-server/src/device_ws.rs` | device WSS channel: capabilities, job push, chunked firmware transfers (16 KB, ack window), `JobReport`; liveness — WS ping + 30 s idle hang-up |
 | `bmcloud-server/src/db.rs` | SQLite schema. No migrations: `CREATE TABLE IF NOT EXISTS` only — adding a column means a new table version or a deliberate decision |
 | `bmcloud-server/src/state.rs` | shared `AppState`: the DB handle, the live WSS socket registry (`ws_connected_since`), the idle timeout |
 | `bmcloud-server/src/errors.rs` | `AppError` enum → HTTP via `IntoResponse` |

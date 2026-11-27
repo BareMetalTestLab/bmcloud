@@ -1,7 +1,7 @@
 use crate::auth::{AuthDevice, unix_now};
 use crate::firmwares;
 use crate::pb::{self, Ack, DeviceMessage, Error, ServerMessage};
-use crate::state::AppState;
+use crate::state::{AppState, Outbound};
 
 use axum::{
     body::Bytes,
@@ -14,11 +14,23 @@ use prost::Message as _;
 
 use rusqlite::params;
 
+use sha2::{Digest, Sha256};
+
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
+
 use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep};
 
 /// Bounded push queue; full = the push is dropped, the job waits for reconnect.
 const WS_PUSH_QUEUE: usize = 32;
+
+/// Firmware chunk size and the unacked-chunk window of a transfer.
+const CHUNK: usize = 16 * 1024;
+const WINDOW_CHUNKS: u64 = 16;
+
+static TRANSFER_SEQ: AtomicU32 = AtomicU32::new(1);
 
 pub async fn device_ws_connect(
     State(state): State<AppState>,
@@ -29,9 +41,10 @@ pub async fn device_ws_connect(
 }
 
 async fn device_socket(state: AppState, device: AuthDevice, mut socket: WebSocket) {
-    let (tx, mut rx) = mpsc::channel::<Message>(WS_PUSH_QUEUE);
+    let (tx, mut rx) = mpsc::channel::<Outbound>(WS_PUSH_QUEUE);
     // The live socket is the liveness truth; the idle rule below kills dead ones.
     let handle = state.ws_connect(device.id, unix_now(), tx.clone());
+    let mut transfers = Transfers::default();
     enqueue_pending_jobs(&state, device.id, &tx);
     // Dropped here: rx closes once a newer socket replaces this one, ending this loop.
     drop(tx);
@@ -44,9 +57,23 @@ async fn device_socket(state: AppState, device: AuthDevice, mut socket: WebSocke
         tokio::select! {
             _ = &mut idle => break, // silence — the stand is gone
             // Server-initiated pushes (jobs now, stream commands later).
-            frame = rx.recv() => {
-                let Some(frame) = frame else { break };
-                if socket.send(frame).await.is_err() {
+            out = rx.recv() => {
+                let Some(out) = out else { break };
+                match out {
+                    Outbound::Frame(frame) => {
+                        if socket.send(frame).await.is_err() {
+                            break;
+                        }
+                    }
+                    // The transfer follows its Job frame; a dropped socket restarts it from byte 0.
+                    Outbound::Job { frame, firmware } => {
+                        if socket.send(frame).await.is_err() {
+                            break;
+                        }
+                        transfers.push(firmware);
+                    }
+                }
+                if !transfers.pump(&mut socket).await {
                     break;
                 }
             }
@@ -59,10 +86,16 @@ async fn device_socket(state: AppState, device: AuthDevice, mut socket: WebSocke
                     continue;
                 }
                 // Tech debt (stage 1): blocking DB lock in async context — fix before stream frames ride this socket.
-                let Some(reply) = handle_message(&state, &device, msg) else {
-                    break;
-                };
-                if socket.send(reply).await.is_err() {
+                match handle_message(&state, &device, msg, &mut transfers) {
+                    Handled::Close => break,
+                    Handled::Silent => {}
+                    Handled::Reply(reply) => {
+                        if socket.send(reply).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+                if !transfers.pump(&mut socket).await {
                     break;
                 }
             }
@@ -72,11 +105,11 @@ async fn device_socket(state: AppState, device: AuthDevice, mut socket: WebSocke
 }
 
 /// Pending jobs go out right after (re)connect; at-least-once, the stand dedupes by job_id.
-fn enqueue_pending_jobs(state: &AppState, device_id: i64, tx: &mpsc::Sender<Message>) {
-    match firmwares::pending_job_frames(state, device_id) {
-        Ok(frames) => {
-            for frame in frames {
-                if tx.try_send(frame).is_err() {
+fn enqueue_pending_jobs(state: &AppState, device_id: i64, tx: &mpsc::Sender<Outbound>) {
+    match firmwares::pending_job_pushes(state, device_id) {
+        Ok(pushes) => {
+            for out in pushes {
+                if tx.try_send(out).is_err() {
                     break; // queue full — the rest stays pending
                 }
             }
@@ -85,32 +118,45 @@ fn enqueue_pending_jobs(state: &AppState, device_id: i64, tx: &mpsc::Sender<Mess
     }
 }
 
-/// One binary protobuf frame in — one out (DeviceMessage → ServerMessage).
-fn handle_message(state: &AppState, device: &AuthDevice, msg: Message) -> Option<Message> {
+#[derive(Debug)]
+enum Handled {
+    Reply(Message),
+    Silent,
+    Close,
+}
+
+fn handle_message(
+    state: &AppState,
+    device: &AuthDevice,
+    msg: Message,
+    transfers: &mut Transfers,
+) -> Handled {
     let bytes = match msg {
         Message::Binary(bytes) => bytes,
-        Message::Close(_) | Message::Ping(_) | Message::Pong(_) => return None,
-        _ => return Some(encode(error("binary frames expected"))),
+        Message::Close(_) | Message::Ping(_) | Message::Pong(_) => return Handled::Close,
+        _ => return Handled::Reply(encode(error("binary frames expected"))),
     };
 
     let incoming = match DeviceMessage::decode(bytes.as_ref()) {
         Ok(msg) => msg,
-        Err(_) => return Some(encode(error("unrecognized message"))),
+        Err(_) => return Handled::Reply(encode(error("unrecognized message"))),
     };
 
-    let out = match incoming.msg {
+    match incoming.msg {
         Some(pb::device_message::Msg::Capabilities(caps)) => {
             if let Err(e) = store_peripherals(state, device.id, &caps.peripherals) {
                 eprintln!("device ws: capabilities store failed: {e}");
-                error("internal error")
+                Handled::Reply(encode(error("internal error")))
             } else {
-                ack("capabilities")
+                Handled::Reply(encode(ack("capabilities")))
             }
         }
         Some(pb::device_message::Msg::JobReport(report)) => match report.status() {
-            pb::job_report::Status::JobUnspecified => error("unknown job status"),
+            pb::job_report::Status::JobUnspecified => {
+                Handled::Reply(encode(error("unknown job status")))
+            }
             status => {
-                match firmwares::apply_job_report(
+                let out = match firmwares::apply_job_report(
                     state,
                     device.id,
                     report.job_id,
@@ -123,13 +169,100 @@ fn handle_message(state: &AppState, device: &AuthDevice, msg: Message) -> Option
                         eprintln!("device ws: job report failed: {e}");
                         error("internal error")
                     }
-                }
+                };
+                Handled::Reply(encode(out))
             }
         },
-        _ => error("unrecognized message"),
-    };
+        // Acks only open the window; a new Begin always resets the receiver.
+        Some(pb::device_message::Msg::TransferAck(ack)) => {
+            transfers.on_ack(&ack);
+            Handled::Silent
+        }
+        _ => Handled::Reply(encode(error("unrecognized message"))),
+    }
+}
 
-    Some(encode(out))
+/// Firmware transfers of one socket, one active at a time (front of the queue).
+#[derive(Default)]
+struct Transfers(VecDeque<Transfer>);
+
+struct Transfer {
+    id: u32,
+    data: Arc<Vec<u8>>,
+    sent: u64,
+    acked: u64,
+    began: bool,
+}
+
+impl Transfers {
+    fn push(&mut self, data: Arc<Vec<u8>>) {
+        self.0.push_back(Transfer {
+            id: TRANSFER_SEQ.fetch_add(1, AtomicOrdering::Relaxed),
+            data,
+            sent: 0,
+            acked: 0,
+            began: false,
+        });
+    }
+
+    fn on_ack(&mut self, ack: &pb::TransferAck) {
+        if let Some(t) = self.0.front_mut()
+            && t.id == ack.transfer_id
+        {
+            t.acked = t.acked.max(ack.received_bytes).min(t.data.len() as u64);
+        }
+    }
+
+    /// Send everything the window allows; false = the socket is gone.
+    async fn pump(&mut self, socket: &mut WebSocket) -> bool {
+        loop {
+            let Some(t) = self.0.front_mut() else {
+                return true;
+            };
+            if !t.began {
+                t.began = true;
+                let begin = ServerMessage {
+                    msg: Some(pb::server_message::Msg::TransferBegin(pb::TransferBegin {
+                        transfer_id: t.id,
+                        total_size: t.data.len() as u64,
+                        sha256: Sha256::digest(&t.data[..]).to_vec(),
+                    })),
+                };
+                if socket.send(encode(begin)).await.is_err() {
+                    return false;
+                }
+            }
+            let total = t.data.len() as u64;
+            while t.sent < total && t.sent < t.acked + WINDOW_CHUNKS * CHUNK as u64 {
+                let start = t.sent as usize;
+                let end = (start + CHUNK).min(t.data.len());
+                let chunk = ServerMessage {
+                    msg: Some(pb::server_message::Msg::TransferChunk(pb::TransferChunk {
+                        transfer_id: t.id,
+                        offset: start as u64,
+                        data: t.data[start..end].to_vec(),
+                    })),
+                };
+                t.sent = end as u64;
+                if socket.send(encode(chunk)).await.is_err() {
+                    return false;
+                }
+            }
+            if t.sent == total {
+                let end = ServerMessage {
+                    msg: Some(pb::server_message::Msg::TransferEnd(pb::TransferEnd {
+                        transfer_id: t.id,
+                    })),
+                };
+                if socket.send(encode(end)).await.is_err() {
+                    return false;
+                }
+                self.0.pop_front(); // fully sent; acks of the tail need no state
+                continue;
+            }
+            return true; // window full — wait for acks
+        }
+    }
 }
 
 fn ack(for_kind: &str) -> ServerMessage {
@@ -227,9 +360,9 @@ mod tests {
         Message::Binary(Bytes::from(buf))
     }
 
-    fn decode_reply(reply: Message) -> ServerMessage {
-        let Message::Binary(bytes) = reply else {
-            panic!("expected a binary frame");
+    fn decode_reply(handled: Handled) -> ServerMessage {
+        let Handled::Reply(Message::Binary(bytes)) = handled else {
+            panic!("expected a reply, got {handled:?}");
         };
         ServerMessage::decode(bytes.as_ref()).unwrap()
     }
@@ -259,14 +392,12 @@ mod tests {
     #[tokio::test]
     async fn capabilities_stores_trimmed_and_deduped() {
         let state = setup();
-        let out = decode_reply(
-            handle_message(
-                &state,
-                &device(),
-                frame(capabilities(&["uart0", "can0", " uart0 ", ""])),
-            )
-            .unwrap(),
-        );
+        let out = decode_reply(handle_message(
+            &state,
+            &device(),
+            frame(capabilities(&["uart0", "can0", " uart0 ", ""])),
+            &mut Transfers::default(),
+        ));
         match out.msg {
             Some(pb::server_message::Msg::Ack(ack)) => {
                 assert_eq!(ack.for_kind, "capabilities")
@@ -282,8 +413,18 @@ mod tests {
     #[tokio::test]
     async fn new_capabilities_replace_the_list() {
         let state = setup();
-        handle_message(&state, &device(), frame(capabilities(&["uart0", "can0"]))).unwrap();
-        handle_message(&state, &device(), frame(capabilities(&["rs232_0"]))).unwrap();
+        decode_reply(handle_message(
+            &state,
+            &device(),
+            frame(capabilities(&["uart0", "can0"])),
+            &mut Transfers::default(),
+        ));
+        decode_reply(handle_message(
+            &state,
+            &device(),
+            frame(capabilities(&["rs232_0"])),
+            &mut Transfers::default(),
+        ));
 
         assert_eq!(
             stored_peripherals(&state).await,
@@ -294,28 +435,35 @@ mod tests {
     #[test]
     fn ping_and_pong_frames_are_control_frames() {
         let state = setup();
-        assert!(
+        assert!(matches!(
             handle_message(
                 &state,
                 &device(),
                 Message::Ping(Bytes::from_static(b"keepalive")),
-            )
-            .is_none()
-        );
-        assert!(handle_message(&state, &device(), Message::Pong(Bytes::new())).is_none());
+                &mut Transfers::default(),
+            ),
+            Handled::Close
+        ));
+        assert!(matches!(
+            handle_message(
+                &state,
+                &device(),
+                Message::Pong(Bytes::new()),
+                &mut Transfers::default()
+            ),
+            Handled::Close
+        ));
     }
 
     #[test]
     fn undecodable_bytes_get_an_error_reply() {
         let state = setup();
-        let out = decode_reply(
-            handle_message(
-                &state,
-                &device(),
-                Message::Binary(Bytes::from_static(&[1, 2, 3])),
-            )
-            .unwrap(),
-        );
+        let out = decode_reply(handle_message(
+            &state,
+            &device(),
+            Message::Binary(Bytes::from_static(&[1, 2, 3])),
+            &mut Transfers::default(),
+        ));
         match out.msg {
             Some(pb::server_message::Msg::Error(e)) => assert!(!e.text.is_empty()),
             other => panic!("expected an error, got {other:?}"),
@@ -325,8 +473,12 @@ mod tests {
     #[test]
     fn text_frame_gets_an_error_reply() {
         let state = setup();
-        let out =
-            decode_reply(handle_message(&state, &device(), Message::Text("hello".into())).unwrap());
+        let out = decode_reply(handle_message(
+            &state,
+            &device(),
+            Message::Text("hello".into()),
+            &mut Transfers::default(),
+        ));
         match out.msg {
             Some(pb::server_message::Msg::Error(e)) => {
                 assert_eq!(e.text, "binary frames expected")
@@ -397,14 +549,12 @@ mod tests {
             seed_job(&conn, "pending");
         }
 
-        let out = decode_reply(
-            handle_message(
-                &state,
-                &device(),
-                job_report(1, pb::job_report::Status::JobFlashing, ""),
-            )
-            .unwrap(),
-        );
+        let out = decode_reply(handle_message(
+            &state,
+            &device(),
+            job_report(1, pb::job_report::Status::JobFlashing, ""),
+            &mut Transfers::default(),
+        ));
         expect_ack(out, "job_report");
         assert_eq!(job_status(&state.db.lock().unwrap()).0, "flashing");
     }
@@ -418,14 +568,12 @@ mod tests {
             seed_job(&conn, "pending");
         }
 
-        let out = decode_reply(
-            handle_message(
-                &state,
-                &device(),
-                job_report(1, pb::job_report::Status::JobDone, ""),
-            )
-            .unwrap(),
-        );
+        let out = decode_reply(handle_message(
+            &state,
+            &device(),
+            job_report(1, pb::job_report::Status::JobDone, ""),
+            &mut Transfers::default(),
+        ));
         expect_ack(out, "job_report");
         assert_eq!(job_status(&state.db.lock().unwrap()), ("done".into(), None));
     }
@@ -439,14 +587,12 @@ mod tests {
             seed_job(&conn, "flashing");
         }
 
-        let out = decode_reply(
-            handle_message(
-                &state,
-                &device(),
-                job_report(1, pb::job_report::Status::JobFailed, "flash write timeout"),
-            )
-            .unwrap(),
-        );
+        let out = decode_reply(handle_message(
+            &state,
+            &device(),
+            job_report(1, pb::job_report::Status::JobFailed, "flash write timeout"),
+            &mut Transfers::default(),
+        ));
         expect_ack(out, "job_report");
         assert_eq!(
             job_status(&state.db.lock().unwrap()),
@@ -463,14 +609,12 @@ mod tests {
             seed_job(&conn, "flashing");
         }
 
-        let out = decode_reply(
-            handle_message(
-                &state,
-                &device(),
-                job_report(999, pb::job_report::Status::JobDone, ""),
-            )
-            .unwrap(),
-        );
+        let out = decode_reply(handle_message(
+            &state,
+            &device(),
+            job_report(999, pb::job_report::Status::JobDone, ""),
+            &mut Transfers::default(),
+        ));
         expect_error(out);
         assert_eq!(job_status(&state.db.lock().unwrap()).0, "flashing");
     }
@@ -484,14 +628,12 @@ mod tests {
             seed_job(&conn, "done");
         }
 
-        let out = decode_reply(
-            handle_message(
-                &state,
-                &device(),
-                job_report(1, pb::job_report::Status::JobDone, ""),
-            )
-            .unwrap(),
-        );
+        let out = decode_reply(handle_message(
+            &state,
+            &device(),
+            job_report(1, pb::job_report::Status::JobDone, ""),
+            &mut Transfers::default(),
+        ));
         expect_error(out);
         assert_eq!(job_status(&state.db.lock().unwrap()).0, "done");
     }
@@ -505,14 +647,12 @@ mod tests {
             seed_job(&conn, "pending");
         }
 
-        let out = decode_reply(
-            handle_message(
-                &state,
-                &device(),
-                job_report(1, pb::job_report::Status::JobUnspecified, ""),
-            )
-            .unwrap(),
-        );
+        let out = decode_reply(handle_message(
+            &state,
+            &device(),
+            job_report(1, pb::job_report::Status::JobUnspecified, ""),
+            &mut Transfers::default(),
+        ));
         expect_error(out);
         assert_eq!(job_status(&state.db.lock().unwrap()).0, "pending");
     }
@@ -536,7 +676,10 @@ mod tests {
         use sha2::Digest as _;
         let digest = sha2::Sha256::digest([1u8]);
         for expected in [1u64, 3] {
-            let Message::Binary(bytes) = rx.try_recv().unwrap() else {
+            let Outbound::Job { frame, .. } = rx.try_recv().unwrap() else {
+                panic!("expected a job push");
+            };
+            let Message::Binary(bytes) = frame else {
                 panic!("expected a binary frame");
             };
             match ServerMessage::decode(bytes.as_ref()).unwrap().msg {

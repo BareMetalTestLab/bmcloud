@@ -1,15 +1,14 @@
-use crate::auth::{AuthDevice, AuthUser, unix_now};
+use crate::auth::{AuthUser, unix_now};
 use crate::device_ws::encode;
 use crate::errors::AppError;
 use crate::pb::{self, ServerMessage};
-use crate::state::AppState;
+use crate::state::{AppState, Outbound};
 
 use axum::{
     Json,
     body::Bytes,
-    extract::ws::Message,
     extract::{Path, Query, State},
-    http::{HeaderName, StatusCode, header},
+    http::StatusCode,
 };
 
 use rusqlite::params;
@@ -17,6 +16,8 @@ use rusqlite::params;
 use serde::{Deserialize, Serialize};
 
 use sha2::{Digest, Sha256};
+
+use std::sync::Arc;
 
 /// How long a claimed job may stay in `flashing` without a report before it
 /// is considered dead (the device crashed or rebooted mid-flash) and failed.
@@ -86,12 +87,10 @@ pub async fn upload_firmware_and_create_job(
     let job_id = db.last_insert_rowid();
     tx.commit()?;
 
-    // Push the job over the device channel; no socket or a full queue just
-    // leaves it pending for the reconnect backlog.
-    let _pushed = state.ws_send(
-        device_id,
-        job_frame(job_id, firmware_id, body.len() as i64, &body),
-    );
+    // Push the job + its firmware over the device channel; no socket or a
+    // full queue just leaves it pending for the reconnect backlog.
+    let frame = encode(job_message(job_id, firmware_id, body.len() as i64, &body));
+    let _pushed = state.ws_send_job(device_id, frame, Arc::new(body.to_vec()));
 
     Ok((
         StatusCode::CREATED,
@@ -104,9 +103,9 @@ pub async fn upload_firmware_and_create_job(
     ))
 }
 
-/// A `Job` push frame; sha256 is computed here, not stored (≤ 8 MB blobs, rare pushes).
-fn job_frame(job_id: i64, firmware_id: i64, size: i64, data: &[u8]) -> Message {
-    encode(ServerMessage {
+/// A `Job` push envelope; sha256 is computed here, not stored (≤ 8 MB blobs, rare pushes).
+fn job_message(job_id: i64, firmware_id: i64, size: i64, data: &[u8]) -> ServerMessage {
+    ServerMessage {
         msg: Some(pb::server_message::Msg::Job(pb::Job {
             job_id: job_id as u64,
             firmware: Some(pb::Firmware {
@@ -115,11 +114,11 @@ fn job_frame(job_id: i64, firmware_id: i64, size: i64, data: &[u8]) -> Message {
                 sha256: Sha256::digest(data).to_vec(),
             }),
         })),
-    })
+    }
 }
 
-/// Encoded `Job` frames for the device's pending jobs, oldest first — the reconnect backlog.
-pub fn pending_job_frames(state: &AppState, device_id: i64) -> rusqlite::Result<Vec<Message>> {
+/// `Job` pushes (frame + firmware blob) for the device's pending jobs, oldest first — the reconnect backlog.
+pub fn pending_job_pushes(state: &AppState, device_id: i64) -> rusqlite::Result<Vec<Outbound>> {
     let db = state.db.lock().unwrap();
     let mut stmt = db.prepare(
         "SELECT j.id, f.id, f.size, f.data
@@ -130,7 +129,11 @@ pub fn pending_job_frames(state: &AppState, device_id: i64) -> rusqlite::Result<
     )?;
     stmt.query_map(params![device_id], |row| {
         let data: Vec<u8> = row.get(3)?;
-        Ok(job_frame(row.get(0)?, row.get(1)?, row.get(2)?, &data))
+        let frame = encode(job_message(row.get(0)?, row.get(1)?, row.get(2)?, &data));
+        Ok(Outbound::Job {
+            frame,
+            firmware: Arc::new(data),
+        })
     })?
     .collect()
 }
@@ -159,26 +162,6 @@ pub fn apply_job_report(
         params![new_status, error, unix_now(), job_id as i64, device_id],
     )?;
     Ok(updated == 1)
-}
-
-pub async fn device_download_firmware(
-    State(state): State<AppState>,
-    Path(firmware_id): Path<i64>,
-    device: AuthDevice,
-) -> Result<([(HeaderName, &'static str); 1], Vec<u8>), AppError> {
-    let db = state.db.lock().unwrap();
-
-    let data: Vec<u8> = db
-        .query_row(
-            "SELECT f.data FROM firmwares f
-             JOIN devices d ON d.user_id = f.user_id
-             WHERE f.id = ?1 AND d.id = ?2",
-            params![firmware_id, device.id],
-            |row| row.get(0),
-        )
-        .map_err(|_| AppError::NotFound)?;
-
-    Ok(([(header::CONTENT_TYPE, "application/octet-stream")], data))
 }
 
 pub async fn list_jobs(
@@ -323,23 +306,29 @@ mod tests {
             let conn = state.db.lock().unwrap();
             user_and_device(&conn);
         }
-        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<crate::state::Outbound>(1);
         state.ws_connect(1, unix_now(), tx);
 
         let flash = upload(&state, &[1, 2, 3, 4]).await;
 
-        let Message::Binary(bytes) = rx.try_recv().unwrap() else {
-            panic!("expected a binary frame");
-        };
+        use crate::state::Outbound;
+        use axum::extract::ws::Message;
         use prost::Message as _;
         use sha2::Digest as _;
+        let Outbound::Job { frame, firmware } = rx.try_recv().unwrap() else {
+            panic!("expected a job push");
+        };
+        let Message::Binary(bytes) = frame else {
+            panic!("expected a binary frame");
+        };
+        assert_eq!(&firmware[..], &[1, 2, 3, 4]);
         match ServerMessage::decode(bytes.as_ref()).unwrap().msg {
             Some(pb::server_message::Msg::Job(job)) => {
                 assert_eq!(job.job_id, flash.job_id as u64);
-                let firmware = job.firmware.unwrap();
-                assert_eq!(firmware.firmware_id, flash.firmware_id as u64);
-                assert_eq!(firmware.size, 4);
-                assert_eq!(&firmware.sha256[..], &Sha256::digest([1, 2, 3, 4])[..]);
+                let fw = job.firmware.unwrap();
+                assert_eq!(fw.firmware_id, flash.firmware_id as u64);
+                assert_eq!(fw.size, 4);
+                assert_eq!(&fw.sha256[..], &Sha256::digest([1, 2, 3, 4])[..]);
             }
             other => panic!("expected a job push, got {other:?}"),
         }
@@ -356,7 +345,7 @@ mod tests {
         let flash = upload(&state, &[9]).await; // no live socket — no push, no error
         assert_eq!(flash.size, 1);
 
-        let backlog = pending_job_frames(&state, 1).unwrap();
+        let backlog = pending_job_pushes(&state, 1).unwrap();
         assert_eq!(backlog.len(), 1); // it waits for the reconnect instead
     }
 

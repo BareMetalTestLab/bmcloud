@@ -39,17 +39,18 @@ WSS (see ARCHITECTURE.md, "Three channels").
 - [x] WS epoch, jobs: the server pushes `Job` over the socket (on upload and
       as a backlog on reconnect, at-least-once), the stand answers
       `JobReport` (FLASHING claims + refreshes the watchdog, DONE/FAILED
-      finish); the REST job/state endpoints are removed — the firmware
-      download stays REST until blob transfers below
+      finish); the REST job/state endpoints are removed
 - [ ] Wire format — protobuf; the contract lives in
       [bmcloud-proto](https://github.com/BareMetalTestLab/bmcloud-proto)
       (a git submodule, pinned tags): one envelope per WSS binary frame,
       `DeviceMessage` / `ServerMessage`, payload types `bytes`, `can_frame`,
       `event` (events are laid in now, they will be needed at stage 3)
-- [ ] Blob transfers over the same WSS (firmware first, artifacts later):
-      chunks of 8–16 KB, an ack window, control frames overtake bulk chunks,
-      sha256 + size verified by the stand before flashing. No firmware
-      download over HTTPS — the stand speaks WSS only
+- [x] Blob transfers over the same WSS: firmware rides the socket after the
+      Job push — 16 KB chunks, a sliding window on cumulative acks, sha256 +
+      size verified by the stand before flashing. A dropped socket restarts
+      the transfer from byte 0 (the still-pending job is re-pushed). The
+      stand speaks WSS only; artifacts in the opposite direction come at
+      stage 3
 - [ ] Tech debt: `device_ws.rs` takes a blocking DB mutex inside the async
       socket loop — fine for capabilities/job reports, must be moved off
       the async context (spawn_blocking or a dedicated DB task) before

@@ -149,16 +149,6 @@ Content-Type: application/octet-stream
         </p>
 
         <div class="endpoint">
-            <p class="ep-head"><span class="method m-get">GET</span><code>/device/firmware/{firmware_id}</code> <span class="auth-tag">device</span></p>
-            <p>Download the firmware bytes (octet-stream), only if the firmware belongs to the
-                device's owner. Referenced by the pushed <code>job</code> frame — until blob
-                transfers move onto the WSS channel, this is the only REST piece left on the
-                device leg.</p>
-            <pre>200 → raw bytes
-404 unknown or foreign firmware</pre>
-        </div>
-
-        <div class="endpoint">
             <p class="ep-head"><span class="method m-get">WS</span><code>/device/ws</code> <span class="auth-tag">device</span></p>
             <p>The device channel. Binary frames only: each frame is one protobuf envelope
                 from <code>bmcloud-proto</code> — <code>DeviceMessage</code> from the device,
@@ -183,6 +173,11 @@ Content-Type: application/octet-stream
 
 ← ServerMessage{ job: { job_id: 42, firmware: { firmware_id: 7, size: 262144,
                           sha256: "9f2b…" } } }                pushed, + on reconnect
+← ServerMessage{ transfer_begin: { transfer_id: 1, total_size: 262144, sha256: "9f2b…" } }
+← ServerMessage{ transfer_chunk: { transfer_id: 1, offset: 0, data: …16 KB… } }
+→ DeviceMessage{ transfer_ack: { transfer_id: 1, received_bytes: 16384 } }   per chunk, cumulative
+← ServerMessage{ transfer_chunk: … }   window: 16 chunks past the last ack
+← ServerMessage{ transfer_end: { transfer_id: 1 } }          stand verifies sha256 + size
 → DeviceMessage{ job_report: { job_id: 42, status: JOB_FLASHING } }
 ← ServerMessage{ ack: { for_kind: "job_report" } }
 → DeviceMessage{ job_report: { job_id: 42, status: JOB_DONE } }</pre>
@@ -190,9 +185,10 @@ Content-Type: application/octet-stream
 
         <h3>The flash loop</h3>
         <pre class="flow">owner    POST /device/{id}/flash?name=app.bin    job → pending
-         ← WS  job { job_id, firmware: { firmware_id, size, sha256 } }
-device   GET  /device/firmware/{firmware_id}      raw bytes (REST until WSS blob transfers)
-device   → WS  job_report { FLASHING }            pending → flashing (re-send refreshes the watchdog)
+         ← WS  job { job_id, firmware: { size, sha256 } } + transfer_begin/chunks/end
+device   → WS  transfer_ack { received_bytes }    cumulative; window = 16 chunks of 16 KB
+         — break → the pending job is re-pushed on reconnect, transfer restarts from byte 0
+device   → WS  job_report { FLASHING }            pending → flashing (after sha256 verified; re-send refreshes the watchdog)
 device   → WS  job_report { DONE | FAILED }       flashing → done | failed</pre>
     </section>
 </body>

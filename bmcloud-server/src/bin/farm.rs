@@ -69,10 +69,9 @@ async fn main() {
 
     // 3. Each device is a WSS stand with its own socket
     for (i, token) in tokens.into_iter().enumerate() {
-        let client = client.clone();
         tokio::spawn(async move {
             loop {
-                if let Err(e) = stand(i, &client, &token).await {
+                if let Err(e) = stand(i, &token).await {
                     eprintln!("esp32-sim-{:02}: {e}, reconnect in 3 s", i + 1);
                     sleep(Duration::from_secs(3)).await;
                 }
@@ -87,7 +86,7 @@ async fn main() {
     println!("farm has been stopped");
 }
 
-async fn stand(i: usize, client: &reqwest::Client, token: &str) -> Result<(), String> {
+async fn stand(i: usize, token: &str) -> Result<(), String> {
     let mut request = format!("{}/device/ws", base().replacen("http", "ws", 1))
         .into_client_request()
         .map_err(|e| e.to_string())?;
@@ -112,6 +111,10 @@ async fn stand(i: usize, client: &reqwest::Client, token: &str) -> Result<(), St
 
     let mut ticker = interval(Duration::from_secs(5));
     ticker.tick().await; // the first tick fires immediately
+    // The firmware of the last pushed job, collected from transfer chunks.
+    let mut job: Option<(u64, pb::Firmware)> = None;
+    let mut receiving: Vec<u8> = Vec::new();
+    let mut transfer_id: u32 = 0;
     loop {
         tokio::select! {
             _ = ticker.tick() => {
@@ -129,8 +132,32 @@ async fn stand(i: usize, client: &reqwest::Client, token: &str) -> Result<(), St
                     None => return Err("socket closed".into()),
                 };
                 match ServerMessage::decode(bytes.as_ref()).ok().and_then(|m| m.msg) {
-                    Some(pb::server_message::Msg::Job(job)) => {
-                        flash(i, &mut socket, client, token, job).await?
+                    Some(pb::server_message::Msg::Job(push)) => {
+                        job = push.firmware.map(|fw| (push.job_id, fw));
+                    }
+                    Some(pb::server_message::Msg::TransferBegin(t)) => {
+                        receiving.clear(); // a new Begin always resets
+                        receiving.reserve(t.total_size as usize);
+                        transfer_id = t.transfer_id;
+                    }
+                    Some(pb::server_message::Msg::TransferChunk(c)) => {
+                        if c.transfer_id == transfer_id {
+                            receiving.extend_from_slice(&c.data);
+                            send(&mut socket, DeviceMessage {
+                                msg: Some(pb::device_message::Msg::TransferAck(pb::TransferAck {
+                                    transfer_id,
+                                    received_bytes: receiving.len() as u64,
+                                })),
+                            })
+                            .await?;
+                        }
+                    }
+                    Some(pb::server_message::Msg::TransferEnd(e)) => {
+                        if e.transfer_id == transfer_id
+                            && let Some((job_id, fw)) = job.take()
+                        {
+                            flash(i, &mut socket, job_id, &fw, &receiving).await?;
+                        }
                     }
                     Some(pb::server_message::Msg::Error(e)) => {
                         eprintln!("esp32-sim-{:02}: server error: {}", i + 1, e.text)
@@ -145,54 +172,29 @@ async fn stand(i: usize, client: &reqwest::Client, token: &str) -> Result<(), St
 async fn flash(
     i: usize,
     socket: &mut Socket,
-    client: &reqwest::Client,
-    token: &str,
-    job: pb::Job,
+    job_id: u64,
+    firmware: &pb::Firmware,
+    bytes: &[u8],
 ) -> Result<(), String> {
-    let Some(firmware) = job.firmware else {
-        return Ok(()); // a job without firmware is not flashable
-    };
-    report(socket, job.job_id, pb::job_report::Status::JobFlashing, "").await?;
-
-    // The firmware download is the last REST piece on the device leg.
-    let result = match download(client, token, firmware.firmware_id).await {
-        Ok(bytes)
-            if bytes.len() as u64 == firmware.size
-                && Sha256::digest(&bytes)[..] == firmware.sha256[..] =>
-        {
-            sleep(Duration::from_secs(1)).await; // pretend to flash
-            println!(
-                "esp32-sim-{:02}: job {} flashed ({} bytes)",
-                i + 1,
-                job.job_id,
-                bytes.len()
-            );
-            (pb::job_report::Status::JobDone, String::new())
-        }
-        Ok(_) => (
+    let verified =
+        bytes.len() as u64 == firmware.size && Sha256::digest(bytes)[..] == firmware.sha256[..];
+    let result = if verified {
+        report(socket, job_id, pb::job_report::Status::JobFlashing, "").await?;
+        sleep(Duration::from_secs(1)).await; // pretend to flash
+        println!(
+            "esp32-sim-{:02}: job {} flashed ({} bytes)",
+            i + 1,
+            job_id,
+            bytes.len()
+        );
+        (pb::job_report::Status::JobDone, String::new())
+    } else {
+        (
             pb::job_report::Status::JobFailed,
             "size or sha256 mismatch".into(),
-        ),
-        Err(e) => (pb::job_report::Status::JobFailed, e),
+        )
     };
-    report(socket, job.job_id, result.0, &result.1).await
-}
-
-async fn download(
-    client: &reqwest::Client,
-    token: &str,
-    firmware_id: u64,
-) -> Result<axum::body::Bytes, String> {
-    let resp = client
-        .get(format!("{}/device/firmware/{firmware_id}", base()))
-        .header("Authorization", format!("Bearer {token}"))
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
-    if !resp.status().is_success() {
-        return Err(format!("firmware download: {}", resp.status()));
-    }
-    resp.bytes().await.map_err(|e| e.to_string())
+    report(socket, job_id, result.0, &result.1).await
 }
 
 async fn report(
