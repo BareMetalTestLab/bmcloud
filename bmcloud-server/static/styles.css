@@ -226,6 +226,60 @@ td {
     white-space: nowrap;
 }
 
+/* Chips are buttons: click opens a stream; the active one is accented */
+button.peri {
+    padding: 0.05rem 0.5rem;
+    font-size: 0.78rem;
+}
+
+.peri.on {
+    border-color: var(--accent);
+    color: #fff;
+}
+
+/* ANSI SGR colors arriving in the device log */
+.ansi-bold { font-weight: bold; }
+.ansi-fg30 { color: #808080; }
+.ansi-fg31 { color: var(--accent); }
+.ansi-fg32 { color: #2ecc71; }
+.ansi-fg33 { color: #f39c12; }
+.ansi-fg34 { color: #5dade2; }
+.ansi-fg35 { color: #af7ac5; }
+.ansi-fg36 { color: #1abc9c; }
+.ansi-fg37 { color: var(--text); }
+.ansi-fg90 { color: var(--muted); }
+.ansi-fg91 { color: #ff6b6b; }
+.ansi-fg92 { color: #7bed9f; }
+.ansi-fg93 { color: #ffd166; }
+.ansi-fg94 { color: #74b9ff; }
+.ansi-fg95 { color: #d9a5ff; }
+.ansi-fg96 { color: #67e8d9; }
+.ansi-fg97 { color: #fff; }
+
+/* Terminal panel of the one open stream */
+#stream-out {
+    margin: 0.5rem 0;
+    padding: 0.6rem 0.75rem;
+    background: #131326;
+    border: 1px solid #2a2a4a;
+    border-radius: 6px;
+    font-size: 0.8rem;
+    line-height: 1.45;
+    height: 16rem;
+    overflow-y: auto;
+    white-space: pre-wrap;
+    word-break: break-all;
+}
+
+.stream-controls {
+    display: flex;
+    gap: 0.5rem;
+}
+
+#stream-input {
+    flex: 1;
+}
+
 td.muted { color: var(--muted); }
 #jobs-msg { color: var(--muted); min-height: 1.2em; }
 #auth-msg { min-height: 1.2em; }

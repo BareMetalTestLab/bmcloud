@@ -15,6 +15,8 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
+use std::collections::HashMap;
+
 const EMAIL: &str = "farmer@bmcloud.local";
 const PASSWORD: &str = "Farmer1!x";
 const COUNT: usize = 10;
@@ -115,6 +117,8 @@ async fn stand(i: usize, token: &str) -> Result<(), String> {
     let mut job: Option<(u64, pb::Firmware)> = None;
     let mut receiving: Vec<u8> = Vec::new();
     let mut transfer_id: u32 = 0;
+    // Open streams: stream_id → peripheral.
+    let mut streams: HashMap<u32, String> = HashMap::new();
     loop {
         tokio::select! {
             _ = ticker.tick() => {
@@ -123,6 +127,11 @@ async fn stand(i: usize, token: &str) -> Result<(), String> {
                     .send(WsMessage::Ping(Vec::new().into()))
                     .await
                     .map_err(|e| e.to_string())?;
+                // Fake DUT output: a line per open stream every tick, esp-log style.
+                for (&sid, periph) in &streams {
+                    let line = format!("\x1b[0;36mesp32-sim-{:02} {periph}: tick\x1b[0m\n", i + 1);
+                    send(&mut socket, stream_data(sid, line.into_bytes())).await?;
+                }
             }
             frame = socket.next() => {
                 let bytes = match frame {
@@ -157,6 +166,36 @@ async fn stand(i: usize, token: &str) -> Result<(), String> {
                             && let Some((job_id, fw)) = job.take()
                         {
                             flash(i, &mut socket, job_id, &fw, &receiving).await?;
+                        }
+                    }
+                    Some(pb::server_message::Msg::StreamOpen(open)) => {
+                        println!(
+                            "esp32-sim-{:02}: stream {} open on {}",
+                            i + 1,
+                            open.stream_id,
+                            open.peripheral
+                        );
+                        streams.insert(open.stream_id, open.peripheral.clone());
+                    }
+                    Some(pb::server_message::Msg::StreamClose(close)) => {
+                        if streams.remove(&close.stream_id).is_some() {
+                            println!("esp32-sim-{:02}: stream {} closed", i + 1, close.stream_id);
+                        }
+                    }
+                    Some(pb::server_message::Msg::StreamData(data)) => {
+                        if let Some(pb::stream_data::Payload::Data(bytes)) = &data.payload
+                            && streams.contains_key(&data.stream_id)
+                        {
+                            // Echo back: the round trip shows up in the REST read.
+                            println!(
+                                "esp32-sim-{:02}: stream {} ← {} bytes: {:?}",
+                                i + 1,
+                                data.stream_id,
+                                bytes.len(),
+                                String::from_utf8_lossy(bytes)
+                            );
+                            let echo = stream_data(data.stream_id, bytes.clone());
+                            send(&mut socket, echo).await?;
                         }
                     }
                     Some(pb::server_message::Msg::Error(e)) => {
@@ -223,4 +262,18 @@ async fn send(socket: &mut Socket, msg: DeviceMessage) -> Result<(), String> {
         .send(WsMessage::Binary(buf.into()))
         .await
         .map_err(|e| e.to_string())
+}
+
+fn stream_data(stream_id: u32, data: Vec<u8>) -> DeviceMessage {
+    let timestamp_us = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_micros() as u64)
+        .unwrap_or(0);
+    DeviceMessage {
+        msg: Some(pb::device_message::Msg::StreamData(pb::StreamData {
+            stream_id,
+            timestamp_us,
+            payload: Some(pb::stream_data::Payload::Data(data)),
+        })),
+    }
 }

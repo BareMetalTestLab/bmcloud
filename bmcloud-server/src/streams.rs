@@ -1,27 +1,36 @@
-use crate::auth::{AuthDevice, AuthUser, unix_now};
+use crate::auth::{AuthUser, unix_now};
+use crate::device_ws::encode;
 use crate::errors::AppError;
+use crate::pb::{self, ServerMessage};
 use crate::state::AppState;
 
 use axum::{
     Json,
     body::Bytes,
+    extract::ws::{Message, WebSocket, WebSocketUpgrade},
     extract::{Path, Query, State},
-    http::{StatusCode, header},
-    response::{IntoResponse, Response},
+    http::StatusCode,
+    response::Response,
 };
 
 use rusqlite::params;
 
 use serde::{Deserialize, Serialize};
 
+use std::time::Duration;
+
+use tokio::time::{Instant, sleep};
+
 /// How many most recent history chunks to keep in the database (a buffer, not an archive).
 const STREAM_HISTORY_CHUNKS: i64 = 256;
+
+/// How often the consumer socket is pinged so intermediaries keep it alive.
+const CONSUMER_PING: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Deserialize)]
 pub struct OpenStreamRequest {
     pub periph: String,
-    /// Port speed for serial peripheries; the stand applies it once it can
-    /// receive commands (WSS era). Absent until then.
+    /// Port speed for serial peripherities; rides the StreamOpen config.
     pub baud: Option<i64>,
 }
 
@@ -78,25 +87,36 @@ pub async fn stream_open(
     }
 
     // one open session per device peripheral — that is the lease
-    let busy = db.query_row(
-        "SELECT COUNT(*) FROM streams
+    let holder = match db.query_row(
+        "SELECT id FROM streams
              WHERE device_id = ?1 AND peripheral = ?2 AND closed_at IS NULL",
         params![device_id, peripheral],
         |row| row.get::<_, i64>(0),
-    )? > 0;
-    if busy {
-        return Err(AppError::StreamBusy);
+    ) {
+        Ok(id) => Some(id),
+        Err(rusqlite::Error::QueryReturnedNoRows) => None,
+        Err(e) => return Err(e.into()),
+    };
+    if let Some(stream_id) = holder {
+        let live = state.stream_has_subscribers(stream_id);
+        return Err(AppError::StreamBusy { stream_id, live });
     }
 
     db.execute(
         "INSERT INTO streams (device_id, peripheral, baud, created_at) VALUES (?1, ?2, ?3, ?4)",
         params![device_id, peripheral, payload.baud, unix_now()],
     )?;
+    let stream_id = db.last_insert_rowid();
+
+    // Configure the peripheral over the device channel; offline — the backlog
+    // re-opens the stream on reconnect.
+    let frame = encode(stream_open_message(stream_id, &peripheral, payload.baud));
+    let _pushed = state.ws_send(device_id, frame);
 
     Ok((
         StatusCode::CREATED,
         Json(OpenStreamResponse {
-            stream_id: db.last_insert_rowid(),
+            stream_id,
             periph: peripheral,
         }),
     ))
@@ -107,24 +127,27 @@ pub async fn stream_close(
     Path(stream_id): Path<i64>,
     user: AuthUser,
 ) -> Result<StatusCode, AppError> {
-    let db = state.db.lock().unwrap();
-
-    let closed = db.execute(
-        "UPDATE streams SET closed_at = ?3
-         WHERE id = ?1 AND closed_at IS NULL
-           AND device_id IN (SELECT id FROM devices WHERE user_id = ?2)",
-        params![stream_id, user.id, unix_now()],
-    )?;
-
-    if closed == 0 {
-        return Err(AppError::NotFound);
-    }
-
+    close_stream(&state, stream_id, user.id)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Consumer write: bytes accumulate in out_pending, and the device picks them up
-/// all at once via GET /device/stream/{id}/data.
+/// Close the row, tell the stand while it is online, wake the subscribers;
+/// `Err(NotFound)` = unknown, foreign or already closed.
+fn close_stream(state: &AppState, stream_id: i64, user_id: i64) -> Result<(), AppError> {
+    let db = state.db.lock().unwrap();
+    let device_id = select_open_stream_device(&db, stream_id, user_id)?;
+    db.execute(
+        "UPDATE streams SET closed_at = ?2 WHERE id = ?1",
+        params![stream_id, unix_now()],
+    )?;
+    let _pushed = state.ws_send(device_id, encode(stream_close_message(stream_id)));
+    state.stream_notify(stream_id); // the next read tells the subscribers it is over
+    Ok(())
+}
+
+/// Consumer write: the body rides the device channel as a StreamData frame.
+/// A live socket is required — buffering writes for a missing stand would
+/// delay them unboundedly, so they fail fast instead.
 pub async fn stream_write(
     State(state): State<AppState>,
     Path(stream_id): Path<i64>,
@@ -132,37 +155,36 @@ pub async fn stream_write(
     body: Bytes,
 ) -> Result<StatusCode, AppError> {
     let db = state.db.lock().unwrap();
-
-    // stream is open and belongs to this user? otherwise 404
-    let owned = db.query_row(
-        "SELECT COUNT(*) FROM streams s JOIN devices d ON d.id = s.device_id
-             WHERE s.id = ?1 AND s.closed_at IS NULL AND d.user_id = ?2",
-        params![stream_id, user.id],
-        |row| row.get::<_, i64>(0),
-    )? > 0;
-    if !owned {
-        return Err(AppError::NotFound);
+    let device_id = select_open_stream_device(&db, stream_id, user.id)?;
+    if body.is_empty() {
+        return Ok(StatusCode::NO_CONTENT);
     }
+    drop(db);
 
-    if !body.is_empty() {
-        // || in SQLite always yields TEXT, so concatenate the bytes here instead:
-        // the handler holds the DB mutex for the whole operation, so there is no race
-        let pending: Vec<u8> = db
-            .query_row(
-                "SELECT out_pending FROM streams WHERE id = ?1",
-                params![stream_id],
-                |row| row.get(0),
-            )
-            .map_err(|_| AppError::NotFound)?;
-        let mut merged = pending;
-        merged.extend_from_slice(&body);
-        db.execute(
-            "UPDATE streams SET out_pending = ?2 WHERE id = ?1",
-            params![stream_id, merged],
-        )?;
+    let frame = encode(stream_data_message(stream_id, &body));
+    if !state.ws_send(device_id, frame) {
+        return Err(AppError::DeviceOffline);
     }
 
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// The device_id of an open stream owned by the user; 404 otherwise.
+fn select_open_stream_device(
+    db: &rusqlite::Connection,
+    stream_id: i64,
+    user_id: i64,
+) -> Result<i64, AppError> {
+    match db.query_row(
+        "SELECT s.device_id FROM streams s JOIN devices d ON d.id = s.device_id
+         WHERE s.id = ?1 AND s.closed_at IS NULL AND d.user_id = ?2",
+        params![stream_id, user_id],
+        |row| row.get(0),
+    ) {
+        Ok(device_id) => Ok(device_id),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Err(AppError::NotFound),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// Consumer read: chunks with seq > cursor; the response carries the new cursor.
@@ -178,15 +200,7 @@ pub async fn stream_read(
 
     let db = state.db.lock().unwrap();
 
-    let owned = db.query_row(
-        "SELECT COUNT(*) FROM streams s JOIN devices d ON d.id = s.device_id
-             WHERE s.id = ?1 AND s.closed_at IS NULL AND d.user_id = ?2",
-        params![stream_id, user.id],
-        |row| row.get::<_, i64>(0),
-    )? > 0;
-    if !owned {
-        return Err(AppError::NotFound);
-    }
+    select_open_stream_device(&db, stream_id, user.id)?;
 
     let mut stmt = db.prepare(
         "SELECT seq, data FROM stream_chunks WHERE stream_id = ?1 AND seq > ?2 ORDER BY seq",
@@ -205,92 +219,277 @@ pub async fn stream_read(
     Ok(Json(StreamReadResponse { cursor, chunks }))
 }
 
-/// Data from the device (what the DUT printed / sent): appended to history with a seq.
-pub async fn device_stream_in(
+// ------------------------------------------------------------ consumer WS face
+
+/// The consumer face of a stream: chunks go out as JSON text frames the moment
+/// they land, writes come back as `{"data": hex}`. The subscription is the
+/// lease — the last subscriber detaching closes the stream.
+pub async fn stream_ws_connect(
     State(state): State<AppState>,
+    ws: WebSocketUpgrade,
     Path(stream_id): Path<i64>,
-    device: AuthDevice,
-    body: Bytes,
-) -> Result<StatusCode, AppError> {
+    user: AuthUser,
+) -> Result<Response, AppError> {
+    {
+        let db = state.db.lock().unwrap();
+        select_open_stream_device(&db, stream_id, user.id)?;
+    }
+    Ok(ws.on_upgrade(move |socket| stream_socket(state, stream_id, user.id, socket)))
+}
+
+async fn stream_socket(state: AppState, stream_id: i64, user_id: i64, mut socket: WebSocket) {
+    let notify = state.stream_subscribe(stream_id);
+    let mut cursor: i64 = -1; // the kept buffer goes out first, then only new chunks
+    let ping = sleep(CONSUMER_PING);
+    tokio::pin!(ping);
+
+    // replay the buffer before waiting — a subscriber never misses what landed earlier
+    if push_new_chunks(&state, stream_id, &mut cursor, &mut socket).await == SocketFlow::Gone {
+        state.stream_unsubscribe(stream_id, &notify);
+        return;
+    }
+
+    loop {
+        tokio::select! {
+            _ = &mut ping => {
+                ping.as_mut().reset(Instant::now() + CONSUMER_PING);
+                if socket.send(Message::Ping(Bytes::new())).await.is_err() {
+                    break;
+                }
+            }
+            _ = notify.notified() => {
+                match push_new_chunks(&state, stream_id, &mut cursor, &mut socket).await {
+                    SocketFlow::Open => {}
+                    SocketFlow::Closed => {
+                        let _ = socket.send(error_frame("stream closed")).await;
+                        break;
+                    }
+                    SocketFlow::Gone => break,
+                }
+            }
+            incoming = socket.recv() => {
+                let Some(Ok(msg)) = incoming else { break };
+                match msg {
+                    Message::Text(text) => match consumer_write(&state, stream_id, user_id, &text) {
+                        ConsumerWrite::Sent => {}
+                        ConsumerWrite::Offline => {
+                            let _ = socket.send(error_frame("device offline or not keeping up")).await;
+                        }
+                        ConsumerWrite::Closed => {
+                            let _ = socket.send(error_frame("stream closed")).await;
+                            break;
+                        }
+                        ConsumerWrite::Bad => {
+                            let _ = socket.send(error_frame("unrecognized message")).await;
+                        }
+                    },
+                    // the browser stack answers pings by itself
+                    Message::Ping(_) | Message::Pong(_) => {}
+                    Message::Close(_) => break,
+                    Message::Binary(_) => {
+                        let _ = socket.send(error_frame("text frames expected")).await;
+                    }
+                }
+            }
+        }
+    }
+
+    // The lease ends with the last subscriber; REST-closed meanwhile — a no-op.
+    if state.stream_unsubscribe(stream_id, &notify) {
+        let _ = close_stream(&state, stream_id, user_id);
+    }
+}
+
+#[derive(PartialEq)]
+enum SocketFlow {
+    Open,
+    Closed,
+    Gone,
+}
+
+/// Chunks past the cursor as one JSON frame — the same shape the REST read returns.
+async fn push_new_chunks(
+    state: &AppState,
+    stream_id: i64,
+    cursor: &mut i64,
+    socket: &mut WebSocket,
+) -> SocketFlow {
+    let chunks = match read_new_chunks(state, stream_id, *cursor) {
+        Ok(Some(chunks)) => chunks,
+        Ok(None) => return SocketFlow::Closed,
+        Err(e) => {
+            eprintln!("stream ws: chunk read failed: {e}");
+            return SocketFlow::Open; // transient — the next notify retries
+        }
+    };
+    *cursor = chunks.last().map_or(*cursor, |chunk| chunk.seq);
+    if chunks.is_empty() {
+        return SocketFlow::Open; // nothing new — no empty frames on the wire
+    }
+    let frame = serde_json::to_string(&StreamReadResponse {
+        cursor: *cursor,
+        chunks,
+    })
+    .expect("json of plain data cannot fail");
+    if socket.send(Message::Text(frame.into())).await.is_err() {
+        return SocketFlow::Gone;
+    }
+    SocketFlow::Open
+}
+
+/// `Ok(None)` = the stream row is closed or gone; ownership was checked at upgrade.
+fn read_new_chunks(
+    state: &AppState,
+    stream_id: i64,
+    cursor: i64,
+) -> rusqlite::Result<Option<Vec<StreamChunkResponse>>> {
     let db = state.db.lock().unwrap();
-
-    // stream is mine and open? otherwise 404
-    let mine = db.query_row(
-        "SELECT COUNT(*) FROM streams WHERE id = ?1 AND device_id = ?2 AND closed_at IS NULL",
-        params![stream_id, device.id],
-        |row| row.get::<_, i64>(0),
-    )? > 0;
-    if !mine {
-        return Err(AppError::NotFound);
-    }
-
-    if body.is_empty() {
-        return Ok(StatusCode::NO_CONTENT);
-    }
-
-    let tx = db.unchecked_transaction()?;
-    let seq: i64 = tx.query_row(
-        "SELECT next_seq FROM streams WHERE id = ?1",
+    let open: i64 = db.query_row(
+        "SELECT COUNT(*) FROM streams WHERE id = ?1 AND closed_at IS NULL",
         params![stream_id],
         |row| row.get(0),
     )?;
+    if open == 0 {
+        return Ok(None);
+    }
+    let mut stmt = db.prepare(
+        "SELECT seq, data FROM stream_chunks WHERE stream_id = ?1 AND seq > ?2 ORDER BY seq",
+    )?;
+    let chunks = stmt
+        .query_map(params![stream_id, cursor], |row| {
+            Ok(StreamChunkResponse {
+                seq: row.get(0)?,
+                data: hex(&row.get::<_, Vec<u8>>(1)?),
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Some(chunks))
+}
+
+enum ConsumerWrite {
+    Sent,
+    Offline,
+    Closed,
+    Bad,
+}
+
+fn consumer_write(state: &AppState, stream_id: i64, user_id: i64, text: &str) -> ConsumerWrite {
+    #[derive(Deserialize)]
+    struct WriteFrame {
+        data: String,
+    }
+    let Ok(frame) = serde_json::from_str::<WriteFrame>(text) else {
+        return ConsumerWrite::Bad;
+    };
+    let Ok(data) = hex_decode(&frame.data) else {
+        return ConsumerWrite::Bad;
+    };
+    if data.is_empty() {
+        return ConsumerWrite::Sent;
+    }
+    let device_id = {
+        let db = state.db.lock().unwrap();
+        match select_open_stream_device(&db, stream_id, user_id) {
+            Ok(device_id) => device_id,
+            Err(_) => return ConsumerWrite::Closed,
+        }
+    };
+    if !state.ws_send(device_id, encode(stream_data_message(stream_id, &data))) {
+        return ConsumerWrite::Offline;
+    }
+    ConsumerWrite::Sent
+}
+
+fn error_frame(text: &str) -> Message {
+    Message::Text(serde_json::json!({ "error": text }).to_string().into())
+}
+
+/// Stand payload for an open stream: appended to the chunk history with a seq.
+/// `Ok(false)` = unknown, closed or a foreign device's stream.
+pub fn apply_stream_data(
+    state: &AppState,
+    device_id: i64,
+    stream_id: u32,
+    data: &[u8],
+) -> rusqlite::Result<bool> {
+    if data.is_empty() {
+        return Ok(true);
+    }
+    let db = state.db.lock().unwrap();
+    let tx = db.unchecked_transaction()?;
+
+    let seq: i64 = match tx.query_row(
+        "SELECT next_seq FROM streams WHERE id = ?1 AND device_id = ?2 AND closed_at IS NULL",
+        params![stream_id as i64, device_id],
+        |row| row.get(0),
+    ) {
+        Ok(seq) => seq,
+        Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(false),
+        Err(e) => return Err(e),
+    };
     tx.execute(
         "INSERT INTO stream_chunks (stream_id, seq, data, created_at) VALUES (?1, ?2, ?3, ?4)",
-        params![stream_id, seq, &body[..], unix_now()],
+        params![stream_id as i64, seq, data, unix_now()],
     )?;
     tx.execute(
         "UPDATE streams SET next_seq = ?2 WHERE id = ?1",
-        params![stream_id, seq + 1],
+        params![stream_id as i64, seq + 1],
     )?;
-    // trim the history right away so polling doesn't bloat the database:
+    // trim the history right away so reads don't bloat the database
     tx.execute(
         "DELETE FROM stream_chunks WHERE stream_id = ?1 AND seq <= ?2 - ?3",
-        params![stream_id, seq, STREAM_HISTORY_CHUNKS - 1],
+        params![stream_id as i64, seq, STREAM_HISTORY_CHUNKS - 1],
     )?;
     tx.commit()?;
-    Ok(StatusCode::NO_CONTENT)
+    state.stream_notify(stream_id as i64); // push to the live consumer sockets
+    Ok(true)
 }
 
-/// Device picks up consumer writes: returns and clears out_pending.
-/// Empty: 204, otherwise 200 with octet-stream.
-pub async fn device_stream_out(
-    State(state): State<AppState>,
-    Path(stream_id): Path<i64>,
-    device: AuthDevice,
-) -> Result<Response, AppError> {
+/// `StreamOpen` pushes for the device's open streams — the reconnect backlog;
+/// the stand treats a repeated open as a reconfigure.
+pub fn open_stream_pushes(state: &AppState, device_id: i64) -> rusqlite::Result<Vec<Message>> {
     let db = state.db.lock().unwrap();
-
-    let tx = db.unchecked_transaction()?;
-
-    let pending: Vec<u8> = match tx.query_row(
-        "SELECT out_pending FROM streams WHERE id = ?1 AND device_id = ?2 AND closed_at IS NULL",
-        params![stream_id, device.id],
-        |row| row.get(0),
-    ) {
-        Ok(pending) => pending,
-        Err(rusqlite::Error::QueryReturnedNoRows) => return Err(AppError::NotFound),
-        Err(e) => {
-            eprintln!("stream out pending read failed: {e}");
-            return Err(AppError::Database);
-        }
-    };
-
-    if pending.is_empty() {
-        tx.commit()?;
-        return Ok(StatusCode::NO_CONTENT.into_response());
-    }
-
-    tx.execute(
-        "UPDATE streams SET out_pending = X'' WHERE id = ?1",
-        params![stream_id],
+    let mut stmt = db.prepare(
+        "SELECT id, peripheral, baud FROM streams
+         WHERE device_id = ?1 AND closed_at IS NULL
+         ORDER BY id",
     )?;
-    tx.commit()?;
+    stmt.query_map(params![device_id], |row| {
+        let stream_id: i64 = row.get(0)?;
+        let peripheral: String = row.get(1)?;
+        let baud: Option<i64> = row.get(2)?;
+        Ok(encode(stream_open_message(stream_id, &peripheral, baud)))
+    })?
+    .collect()
+}
 
-    Ok((
-        [(header::CONTENT_TYPE, "application/octet-stream")],
-        pending,
-    )
-        .into_response())
+fn stream_open_message(stream_id: i64, peripheral: &str, baud: Option<i64>) -> ServerMessage {
+    ServerMessage {
+        msg: Some(pb::server_message::Msg::StreamOpen(pb::StreamOpen {
+            stream_id: stream_id as u32,
+            peripheral: peripheral.to_string(),
+            config: baud
+                .map(|baud| pb::stream_open::Config::Uart(pb::UartConfig { baud: baud as u32 })),
+        })),
+    }
+}
+
+fn stream_close_message(stream_id: i64) -> ServerMessage {
+    ServerMessage {
+        msg: Some(pb::server_message::Msg::StreamClose(pb::StreamClose {
+            stream_id: stream_id as u32,
+        })),
+    }
+}
+
+fn stream_data_message(stream_id: i64, data: &[u8]) -> ServerMessage {
+    ServerMessage {
+        msg: Some(pb::server_message::Msg::StreamData(pb::StreamData {
+            stream_id: stream_id as u32,
+            timestamp_us: 0, // the pin stamp is the stand's; writes carry none
+            payload: Some(pb::stream_data::Payload::Data(data.to_vec())),
+        })),
+    }
 }
 
 fn hex(data: &[u8]) -> String {
@@ -303,23 +502,38 @@ fn hex(data: &[u8]) -> String {
     out
 }
 
+/// Consumer WS writes arrive hex-encoded, matching the read frames.
+fn hex_decode(hex: &str) -> Result<Vec<u8>, String> {
+    let bytes = hex.as_bytes();
+    if !bytes.len().is_multiple_of(2) {
+        return Err("odd-length hex".into());
+    }
+    fn nibble(c: u8) -> Result<u8, String> {
+        match c {
+            b'0'..=b'9' => Ok(c - b'0'),
+            b'a'..=b'f' => Ok(c - b'a' + 10),
+            b'A'..=b'F' => Ok(c - b'A' + 10),
+            _ => Err(format!("invalid hex digit '{}'", c as char)),
+        }
+    }
+    bytes
+        .chunks(2)
+        .map(|pair| Ok(nibble(pair[0])? << 4 | nibble(pair[1])?))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auth::{AuthDevice, AuthUser};
     use crate::db;
+    use crate::state::Outbound;
+
+    use tokio::sync::mpsc;
 
     fn user(id: i64) -> AuthUser {
         AuthUser {
             id,
             email: "a@mail.ru".to_string(),
-        }
-    }
-
-    fn device(id: i64) -> AuthDevice {
-        AuthDevice {
-            id,
-            name: "dev".to_string(),
         }
     }
 
@@ -361,11 +575,41 @@ mod tests {
         .stream_id
     }
 
+    /// A live fake socket of device 1: pushes land in the returned queue.
+    fn live_socket(state: &AppState) -> mpsc::Receiver<Outbound> {
+        let (tx, rx) = mpsc::channel(4);
+        state.ws_connect(1, unix_now(), tx);
+        rx
+    }
+
+    fn decode_frame(frame: Message) -> ServerMessage {
+        use prost::Message as _;
+        let Message::Binary(bytes) = frame else {
+            panic!("expected a binary frame");
+        };
+        ServerMessage::decode(bytes.as_ref()).unwrap()
+    }
+
+    fn next_push(rx: &mut mpsc::Receiver<Outbound>) -> ServerMessage {
+        let Outbound::Frame(frame) = rx.try_recv().unwrap() else {
+            panic!("expected a plain frame push");
+        };
+        decode_frame(frame)
+    }
+
+    #[test]
+    fn hex_decode_roundtrips_the_read_frames() {
+        assert_eq!(hex_decode(&hex(b"BOOT\n")).unwrap(), b"BOOT\n");
+        assert!(hex_decode("4g").is_err());
+        assert!(hex_decode("4").is_err());
+    }
+
     #[tokio::test]
     async fn second_open_of_same_peripheral_conflicts() {
         let state = setup();
-        open(&state, "uart0").await;
+        let sid = open(&state, "uart0").await;
 
+        // no subscriber attached — the holder is reported orphaned (takeoverable)
         let err = stream_open(
             State(state.clone()),
             Path(1),
@@ -377,7 +621,34 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert_eq!(err, AppError::StreamBusy);
+        assert_eq!(
+            err,
+            AppError::StreamBusy {
+                stream_id: sid,
+                live: false
+            }
+        );
+
+        // a live consumer socket makes the holder untakeoverable
+        let _sub = state.stream_subscribe(sid);
+        let err = stream_open(
+            State(state.clone()),
+            Path(1),
+            user(1),
+            Json(OpenStreamRequest {
+                periph: "uart0".to_string(),
+                baud: None,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err,
+            AppError::StreamBusy {
+                stream_id: sid,
+                live: true
+            }
+        );
 
         // a different peripheral of the same device opens freely
         open(&state, "can0").await;
@@ -410,26 +681,140 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn device_in_then_user_reads_with_cursor() {
+    async fn open_pushes_stream_open_with_the_config() {
+        let state = setup();
+        let mut rx = live_socket(&state);
+
+        let sid = open_with(&state, "uart0", Some(115200)).await;
+
+        match next_push(&mut rx).msg {
+            Some(pb::server_message::Msg::StreamOpen(open)) => {
+                assert_eq!(open.stream_id, sid as u32);
+                assert_eq!(open.peripheral, "uart0");
+                assert_eq!(
+                    open.config,
+                    Some(pb::stream_open::Config::Uart(pb::UartConfig {
+                        baud: 115200
+                    }))
+                );
+            }
+            other => panic!("expected a stream open, got {other:?}"),
+        }
+        assert!(rx.try_recv().is_err()); // nothing else in the queue
+    }
+
+    #[tokio::test]
+    async fn open_without_a_socket_leaves_the_backlog() {
+        let state = setup();
+        open(&state, "uart0").await; // no live socket — no push, no error
+
+        let pushes = open_stream_pushes(&state, 1).unwrap();
+        assert_eq!(pushes.len(), 1); // it waits for the reconnect instead
+        match decode_frame(pushes[0].clone()).msg {
+            Some(pb::server_message::Msg::StreamOpen(open)) => {
+                assert_eq!(open.peripheral, "uart0")
+            }
+            other => panic!("expected a stream open, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn close_pushes_stream_close() {
+        let state = setup();
+        let mut rx = live_socket(&state);
+        let sid = open(&state, "uart0").await;
+        let _ = rx.try_recv(); // the StreamOpen push is not this test's business
+
+        stream_close(State(state), Path(sid), user(1))
+            .await
+            .unwrap();
+
+        match next_push(&mut rx).msg {
+            Some(pb::server_message::Msg::StreamClose(close)) => {
+                assert_eq!(close.stream_id, sid as u32)
+            }
+            other => panic!("expected a stream close, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn backlog_lists_open_streams_only() {
+        let state = setup();
+        open(&state, "uart0").await;
+        let sid = open(&state, "can0").await;
+        stream_close(State(state.clone()), Path(sid), user(1))
+            .await
+            .unwrap();
+
+        let pushes = open_stream_pushes(&state, 1).unwrap();
+        assert_eq!(pushes.len(), 1);
+        match decode_frame(pushes[0].clone()).msg {
+            Some(pb::server_message::Msg::StreamOpen(open)) => {
+                assert_eq!(open.peripheral, "uart0")
+            }
+            other => panic!("expected a stream open, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn write_reaches_the_live_socket() {
+        let state = setup();
+        let sid = open(&state, "uart0").await;
+        let mut rx = live_socket(&state);
+        let _ = rx.try_recv(); // skip the StreamOpen push
+
+        for body in [&b"AT+V"[..], &b"ERSION\n"[..]] {
+            stream_write(
+                State(state.clone()),
+                Path(sid),
+                user(1),
+                Bytes::from_static(body),
+            )
+            .await
+            .unwrap();
+            match next_push(&mut rx).msg {
+                Some(pb::server_message::Msg::StreamData(data)) => {
+                    assert_eq!(data.stream_id, sid as u32);
+                    match data.payload {
+                        Some(pb::stream_data::Payload::Data(bytes)) => {
+                            assert_eq!(&bytes[..], body)
+                        }
+                        other => panic!("expected byte data, got {other:?}"),
+                    }
+                }
+                other => panic!("expected stream data, got {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn write_without_a_live_socket_is_rejected() {
         let state = setup();
         let sid = open(&state, "uart0").await;
 
-        device_stream_in(
+        let err = stream_write(
             State(state.clone()),
             Path(sid),
-            device(1),
-            Bytes::from_static(b"BOOT\n"),
+            user(1),
+            Bytes::from_static(b"x"),
         )
         .await
-        .unwrap();
-        device_stream_in(
-            State(state.clone()),
-            Path(sid),
-            device(1),
-            Bytes::from_static(b"OK\n"),
-        )
-        .await
-        .unwrap();
+        .unwrap_err();
+        assert_eq!(err, AppError::DeviceOffline);
+
+        // an empty write is a no-op even offline
+        stream_write(State(state), Path(sid), user(1), Bytes::new())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn stand_data_appends_with_seq_and_user_reads_with_cursor() {
+        let state = setup();
+        let sid = open(&state, "uart0").await;
+
+        assert!(apply_stream_data(&state, 1, sid as u32, b"BOOT\n").unwrap());
+        assert!(apply_stream_data(&state, 1, sid as u32, b"OK\n").unwrap());
 
         let first = stream_read(
             State(state.clone()),
@@ -460,40 +845,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn user_write_then_device_takes_all() {
+    async fn stand_data_for_foreign_or_unknown_streams_is_rejected() {
         let state = setup();
         let sid = open(&state, "uart0").await;
 
-        stream_write(
-            State(state.clone()),
+        // a different stand cannot write into someone else's stream
+        assert!(!apply_stream_data(&state, 2, sid as u32, b"x").unwrap());
+        assert!(!apply_stream_data(&state, 1, 999, b"x").unwrap());
+
+        // empty payloads are a silent no-op
+        assert!(apply_stream_data(&state, 1, sid as u32, b"").unwrap());
+
+        let read = stream_read(
+            State(state),
             Path(sid),
             user(1),
-            Bytes::from_static(b"AT+V"),
+            Query(StreamCursorQuery { cursor: None }),
         )
         .await
-        .unwrap();
-        stream_write(
-            State(state.clone()),
-            Path(sid),
-            user(1),
-            Bytes::from_static(b"ERSION\n"),
-        )
-        .await
-        .unwrap();
-
-        // the writes were concatenated and handed over in one piece
-        let resp = device_stream_out(State(state.clone()), Path(sid), device(1))
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
-        assert_eq!(&body[..], b"AT+VERSION\n");
-
-        // second pickup gets nothing
-        let resp = device_stream_out(State(state), Path(sid), device(1))
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+        .unwrap()
+        .0;
+        assert!(read.chunks.is_empty());
     }
 
     #[tokio::test]
@@ -505,23 +877,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(
-            device_stream_in(
-                State(state.clone()),
-                Path(sid),
-                device(1),
-                Bytes::from_static(b"x")
-            )
-            .await
-            .unwrap_err(),
-            AppError::NotFound
-        );
-        assert_eq!(
-            device_stream_out(State(state.clone()), Path(sid), device(1))
-                .await
-                .unwrap_err(),
-            AppError::NotFound
-        );
+        assert!(!apply_stream_data(&state, 1, sid as u32, b"x").unwrap());
         assert_eq!(
             stream_write(
                 State(state.clone()),

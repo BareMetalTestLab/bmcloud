@@ -26,6 +26,13 @@ const flashBtn = document.getElementById('flash-btn');
 const monPanel = document.getElementById('monitoring-panel');
 const monSummary = document.getElementById('mon-summary');
 const monBody = document.getElementById('mon-body');
+const streamPanel = document.getElementById('stream-panel');
+const streamTitle = document.getElementById('stream-title');
+const streamOut = document.getElementById('stream-out');
+const streamInput = document.getElementById('stream-input');
+const streamSendBtn = document.getElementById('stream-send-btn');
+const streamCloseBtn = document.getElementById('stream-close-btn');
+const streamMsg = document.getElementById('stream-msg');
 
 async function api(path, method, body) {
     const headers = {};
@@ -107,6 +114,7 @@ function enter() {
 }
 
 async function doLogout() {
+    await closeStream();
     await api('/logout', 'POST');
     document.getElementById('logout-btn').hidden = true;
     authSection.hidden = false;
@@ -370,9 +378,13 @@ function makePeripheralsCell(d) {
         return td;
     }
     for (const p of d.peripherals) {
-        const chip = document.createElement('span');
+        const chip = document.createElement('button');
+        chip.type = 'button';
         chip.className = 'peri';
         chip.textContent = p;
+        chip.title = 'open a stream';
+        if (stream && stream.deviceId === d.id && stream.periph === p) chip.classList.add('on');
+        chip.addEventListener('click', () => openStream(d.id, p));
         td.appendChild(chip);
     }
     return td;
@@ -407,6 +419,180 @@ function renderDeviceSelect(devices) {
     if (prev !== '' && devices.some((d) => String(d.id) === prev)) {
         flashDeviceSelect.value = prev;
     }
+}
+
+// -------------------------------------------------------------- stream terminal
+
+// The one stream the terminal panel follows: { id, deviceId, periph, ws }.
+// The WS subscription is the lease: dropping it (Close, tab, logout) closes
+// the stream on the server and releases the peripheral on the stand.
+let stream = null;
+const streamDecoder = new TextDecoder(); // lossy: invalid UTF-8 becomes U+FFFD, the log stays readable
+
+function setStreamMsg(text) {
+    streamMsg.textContent = text;
+}
+
+async function openStream(deviceId, periph) {
+    if (stream && stream.deviceId === deviceId && stream.periph === periph) {
+        streamPanel.hidden = false; // already open - just bring the panel up
+        streamInput.focus();
+        return;
+    }
+    if (stream) await closeStream(); // one terminal at a time - switching closes the old one
+    try {
+        let resp = await api('/devices/' + deviceId + '/streams', 'POST', { periph });
+        if (resp.status === 409) {
+            const err = await resp.json().catch(() => null);
+            // an orphaned row (a session that died without its WS lease) is taken over
+            if (err && err.stream_id !== undefined && !err.live) {
+                await api('/streams/' + err.stream_id, 'DELETE').catch(() => null);
+                resp = await api('/devices/' + deviceId + '/streams', 'POST', { periph });
+            }
+        }
+        if (resp.status !== 201) {
+            const err = await resp.json().catch(() => null);
+            setMsg(err ? err.error : 'Failed to open ' + periph);
+            return;
+        }
+        const body = await resp.json();
+
+        const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+        const ws = new WebSocket(proto + '://' + location.host + '/streams/' + body.stream_id + '/ws');
+        stream = { id: body.stream_id, deviceId, periph, ws };
+        ws.onmessage = (e) => onStreamFrame(e);
+        ws.onclose = () => onStreamClosed(body.stream_id);
+
+        const name = devicesById.get(deviceId)?.name ?? '#' + deviceId;
+        streamTitle.textContent = name + ' · ' + periph + ' · stream #' + body.stream_id;
+        streamOut.textContent = '';
+        ansiFg = null; // the color state of the previous stream must not leak in
+        ansiBold = false;
+        setStreamMsg(devicesById.get(deviceId)?.state === 'offline'
+            ? 'device offline - the stream opens on its reconnect'
+            : '');
+        streamPanel.hidden = false;
+        streamInput.focus();
+        renderMonitoring(); // light up the chip of the active stream
+    } catch (e) {
+        setMsg('Server unreachable');
+    }
+}
+
+function onStreamFrame(e) {
+    if (!stream) return;
+    let frame;
+    try {
+        frame = JSON.parse(e.data);
+    } catch (err) {
+        return;
+    }
+    if (frame.error) {
+        setStreamMsg(frame.error);
+        return;
+    }
+    if (!frame.chunks) return;
+    appendChunks(frame.chunks);
+    setStreamMsg('');
+}
+
+// An unexpected drop: the panel stays with its log; the chip click reopens.
+function onStreamClosed(id) {
+    if (!stream || stream.id !== id) return; // a close of an already-replaced terminal
+    stream = null;
+    setStreamMsg('stream closed');
+    // the server closes the row on the drop; this covers a socket that never attached
+    api('/streams/' + id, 'DELETE').catch(() => null);
+    renderMonitoring();
+}
+
+function appendChunks(chunks) {
+    if (chunks.length === 0) return;
+    let text = '';
+    for (const c of chunks) {
+        // stream:true keeps multi-byte characters split across chunks decodable
+        text += streamDecoder.decode(hexToBytes(c.data), { stream: true });
+    }
+    text += streamDecoder.decode(); // flush
+    appendRendered(text);
+}
+
+// ANSI SGR state persists across chunks — a color holds until the next reset,
+// exactly like in a real terminal.
+let ansiFg = null;
+let ansiBold = false;
+
+function applySgr(codes) {
+    if (codes === '') codes = '0';
+    for (const code of codes.split(';')) {
+        if (code === '0') {
+            ansiFg = null;
+            ansiBold = false;
+        } else if (code === '1') {
+            ansiBold = true;
+        } else if (code === '22') {
+            ansiBold = false;
+        } else if ((code >= '30' && code <= '37') || (code >= '90' && code <= '97')) {
+            ansiFg = code;
+        } else if (code === '39') {
+            ansiFg = null;
+        }
+    }
+}
+
+function appendRendered(text) {
+    for (const part of text.split(/(\x1b\[[0-9;]*m)/)) {
+        if (part === '') continue;
+        if (part.startsWith('\x1b[')) {
+            applySgr(part.slice(2, -1));
+            continue;
+        }
+        const span = document.createElement('span');
+        span.className = (ansiBold ? 'ansi-bold ' : '') + (ansiFg ? 'ansi-fg' + ansiFg : '');
+        // other CSI sequences (cursor moves, clears) are dropped; CRLF folds to LF
+        span.textContent = part.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '').replace(/\r\n?/g, '\n');
+        streamOut.appendChild(span);
+    }
+    while (streamOut.childNodes.length > 2000) streamOut.removeChild(streamOut.firstChild);
+    streamOut.scrollTop = streamOut.scrollHeight;
+}
+
+function hexToBytes(hex) {
+    const out = new Uint8Array(hex.length / 2);
+    for (let i = 0; i < out.length; i++) {
+        out[i] = parseInt(hex.substring(i * 2, i * 2 + 2), 16);
+    }
+    return out;
+}
+
+function bytesToHex(bytes) {
+    let hex = '';
+    for (const b of bytes) hex += b.toString(16).padStart(2, '0');
+    return hex;
+}
+
+function sendStream() {
+    if (!stream || streamInput.value === '') return;
+    try {
+        stream.ws.send(JSON.stringify({ data: bytesToHex(new TextEncoder().encode(streamInput.value + '\n')) }));
+        streamInput.value = '';
+        setStreamMsg(''); // failures arrive as error frames
+    } catch (e) {
+        setStreamMsg('send failed');
+    }
+    streamInput.focus();
+}
+
+async function closeStream() {
+    const s = stream;
+    if (!s) return;
+    stream = null; // this terminal's onclose becomes a no-op
+    try { s.ws.close(); } catch (e) { /* already dead */ }
+    streamPanel.hidden = true;
+    // The server closes the row on the socket drop; DELETE is the synchronous
+    // belt-and-braces so the peripheral frees up even before that lands.
+    try { await api('/streams/' + s.id, 'DELETE'); } catch (e) { /* already gone */ }
+    renderMonitoring();
 }
 
 // The flash endpoint takes the raw file as the body and its name in the query -
@@ -513,6 +699,14 @@ apiTokenBtn.addEventListener('click', createApiToken);
 document.getElementById('copy-api-token-btn').addEventListener('click', copyApiToken);
 flashBtn.addEventListener('click', createJob);
 firmwareFileInput.addEventListener('change', renderFileName);
+streamSendBtn.addEventListener('click', sendStream);
+streamCloseBtn.addEventListener('click', closeStream);
+streamInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+        e.preventDefault();
+        sendStream();
+    }
+});
 renderFileName();
 newDeviceInput.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {

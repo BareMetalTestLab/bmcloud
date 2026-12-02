@@ -77,11 +77,17 @@ Who gets reworked and who doesn't:
     it starts flashing;
   - one generic transfer mechanism (`begin` / `chunk` / `end` + transfer id),
     reused later for artifact uploads in the opposite direction.
-- **Transition period:** the device leg is WSS-only for control — job push
+- **Transition period:** the device leg is WSS-only — job push
   (`Job` at creation and as a backlog on reconnect, at-least-once),
-  `JobReport` back, liveness — WS ping/pong (30 s of silence hangs up); the
-  old REST job polling/report and state endpoints are removed. The firmware download is the last REST piece
-  on this leg, until blob transfers move it into the same socket.
+  `JobReport` back, firmware as chunked blob transfers, peripheral streams
+  (`StreamOpen` on open and re-pushed on reconnect, `StreamData` both ways,
+  `StreamClose`), liveness — WS ping/pong (30 s of silence hangs up); the
+  old REST job polling/report, state and stream-pickup endpoints are
+  removed. The consumer side: CI scripts use REST (open, write, cursor
+  read); the web terminal subscribes with a WS (`/streams/{id}/ws`) and
+  gets chunks pushed. The subscription is the interim lease — the last
+  subscriber detaching closes the stream and the stand releases the
+  peripheral (real leases arrive later).
 
 ## Diagram 1. Stand connection and the peripheral list from the device
 

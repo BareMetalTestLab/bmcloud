@@ -100,8 +100,7 @@ fn create_schema(conn: &Connection) -> rusqlite::Result<()> {
             baud INTEGER,
             created_at INTEGER NOT NULL,
             closed_at INTEGER,
-            next_seq INTEGER NOT NULL DEFAULT 0,
-            out_pending BLOB NOT NULL DEFAULT X''
+            next_seq INTEGER NOT NULL DEFAULT 0
         )",
         [],
     )?;

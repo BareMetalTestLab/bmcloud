@@ -183,6 +183,66 @@ async fn send_transfer_ack(stand: &mut Stand, transfer_id: u32, received_bytes: 
     stand.send(WsMessage::Binary(buf.into())).await.unwrap();
 }
 
+async fn send_stream_data(stand: &mut Stand, stream_id: u32, data: &[u8]) {
+    let mut buf = Vec::new();
+    DeviceMessage {
+        msg: Some(pb::device_message::Msg::StreamData(pb::StreamData {
+            stream_id,
+            timestamp_us: 0,
+            payload: Some(pb::stream_data::Payload::Data(data.to_vec())),
+        })),
+    }
+    .encode(&mut buf)
+    .unwrap();
+    stand.send(WsMessage::Binary(buf.into())).await.unwrap();
+}
+
+async fn open_stream(
+    client: &reqwest::Client,
+    base: &str,
+    session: &str,
+    device_id: i64,
+    periph: &str,
+    baud: Option<i64>,
+) -> i64 {
+    let response = client
+        .post(format!("{base}/devices/{device_id}/streams"))
+        .header("Authorization", format!("Bearer {session}"))
+        .json(&json!({ "periph": periph, "baud": baud }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    response.json::<serde_json::Value>().await.unwrap()["stream_id"]
+        .as_i64()
+        .unwrap()
+}
+
+/// The stand's frame is appended asynchronously — poll the read until it lands.
+async fn read_chunks(
+    client: &reqwest::Client,
+    base: &str,
+    session: &str,
+    stream_id: i64,
+) -> serde_json::Value {
+    for _ in 0..50 {
+        let body: serde_json::Value = client
+            .get(format!("{base}/streams/{stream_id}/data"))
+            .header("Authorization", format!("Bearer {session}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if !body["chunks"].as_array().unwrap().is_empty() {
+            return body;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("no stream data arrived within 2.5 s");
+}
+
 #[tokio::test]
 async fn job_is_pushed_reported_and_backlogged_over_ws() {
     let (base, ws_url) = spawn_app().await;
@@ -421,4 +481,279 @@ async fn ws_connect_rejects_non_device_tokens() {
         .await
         .unwrap();
     assert!(try_connect(&ws_url, &device_token).await.is_err());
+}
+
+#[tokio::test]
+async fn streams_ride_the_device_socket() {
+    let (base, ws_url) = spawn_app().await;
+    let client = reqwest::Client::new();
+    let (session, device_token) = register_login_device(&client, &base).await;
+    let devices: serde_json::Value = client
+        .get(format!("{base}/devices"))
+        .header("Authorization", format!("Bearer {session}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let device_id = devices[0]["id"].as_i64().unwrap();
+
+    let mut stand = connect_stand(&ws_url, &device_token).await;
+
+    // 1. Open: the server configures the peripheral over the socket.
+    let sid = open_stream(&client, &base, &session, device_id, "uart0", Some(115200)).await;
+    match next_server_message(&mut stand).await.msg {
+        Some(pb::server_message::Msg::StreamOpen(open)) => {
+            assert_eq!(open.stream_id, sid as u32);
+            assert_eq!(open.peripheral, "uart0");
+            assert_eq!(
+                open.config,
+                Some(pb::stream_open::Config::Uart(pb::UartConfig {
+                    baud: 115200
+                }))
+            );
+        }
+        other => panic!("expected a stream open, got {other:?}"),
+    }
+
+    // 2. Write: bytes toward the DUT as a StreamData frame.
+    let response = client
+        .post(format!("{base}/streams/{sid}/data"))
+        .header("Content-Type", "application/octet-stream")
+        .header("Authorization", format!("Bearer {session}"))
+        .body("AT+VERSION\n")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    match next_server_message(&mut stand).await.msg {
+        Some(pb::server_message::Msg::StreamData(data)) => {
+            assert_eq!(data.stream_id, sid as u32);
+            match data.payload {
+                Some(pb::stream_data::Payload::Data(bytes)) => {
+                    assert_eq!(&bytes[..], b"AT+VERSION\n")
+                }
+                other => panic!("expected byte data, got {other:?}"),
+            }
+        }
+        other => panic!("expected stream data, got {other:?}"),
+    }
+
+    // 3. Read: the DUT's answer rides the same socket back into the cursor buffer.
+    send_stream_data(&mut stand, sid as u32, b"VERSION=1.2.3\n").await;
+    let read = read_chunks(&client, &base, &session, sid).await;
+    assert_eq!(read["chunks"][0]["data"], "56455253494f4e3d312e322e330a");
+    assert_eq!(read["cursor"], 0);
+
+    // 4. Close: the stand releases the peripheral.
+    let response = client
+        .delete(format!("{base}/streams/{sid}"))
+        .header("Authorization", format!("Bearer {session}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    match next_server_message(&mut stand).await.msg {
+        Some(pb::server_message::Msg::StreamClose(close)) => {
+            assert_eq!(close.stream_id, sid as u32)
+        }
+        other => panic!("expected a stream close, got {other:?}"),
+    }
+
+    // 5. A closed stream is gone: write → 404.
+    let response = client
+        .post(format!("{base}/streams/{sid}/data"))
+        .header("Authorization", format!("Bearer {session}"))
+        .body("x")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn orphaned_stream_row_is_reported_and_takeoverable() {
+    let (base, _ws_url) = spawn_app().await;
+    let client = reqwest::Client::new();
+    let (session, _device_token) = register_login_device(&client, &base).await;
+    let devices: serde_json::Value = client
+        .get(format!("{base}/devices"))
+        .header("Authorization", format!("Bearer {session}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let device_id = devices[0]["id"].as_i64().unwrap();
+
+    // opened over REST, never subscribed — an orphaned holder
+    let sid = open_stream(&client, &base, &session, device_id, "uart0", None).await;
+
+    let response = client
+        .post(format!("{base}/devices/{device_id}/streams"))
+        .header("Authorization", format!("Bearer {session}"))
+        .json(&json!({ "periph": "uart0" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["error"], "stream already open for this peripheral");
+    assert_eq!(body["stream_id"], sid);
+    assert_eq!(body["live"], false);
+
+    // the takeover: close the orphan, the peripheral opens again
+    let response = client
+        .delete(format!("{base}/streams/{sid}"))
+        .header("Authorization", format!("Bearer {session}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let sid2 = open_stream(&client, &base, &session, device_id, "uart0", None).await;
+    assert_ne!(sid2, sid);
+}
+
+/// Consumer text frames of /streams/{id}/ws, control frames skipped.
+async fn next_consumer_frame(ws: &mut Stand) -> serde_json::Value {
+    loop {
+        let frame = ws.next().await.expect("consumer socket closed").unwrap();
+        if let WsMessage::Text(text) = frame {
+            return serde_json::from_str(&text).unwrap();
+        }
+    }
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[tokio::test]
+async fn consumer_ws_pushes_writes_and_closes_the_stream() {
+    let (base, ws_url) = spawn_app().await;
+    let client = reqwest::Client::new();
+    let (session, device_token) = register_login_device(&client, &base).await;
+    let devices: serde_json::Value = client
+        .get(format!("{base}/devices"))
+        .header("Authorization", format!("Bearer {session}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let device_id = devices[0]["id"].as_i64().unwrap();
+
+    let mut stand = connect_stand(&ws_url, &device_token).await;
+    let sid = open_stream(&client, &base, &session, device_id, "uart0", None).await;
+    match next_server_message(&mut stand).await.msg {
+        Some(pb::server_message::Msg::StreamOpen(open)) => {
+            assert_eq!(open.stream_id, sid as u32)
+        }
+        other => panic!("expected a stream open, got {other:?}"),
+    }
+
+    let mut request = ws_url
+        .replace("/device/ws", &format!("/streams/{sid}/ws"))
+        .into_client_request()
+        .unwrap();
+    request.headers_mut().insert(
+        "Authorization",
+        format!("Bearer {session}").parse().unwrap(),
+    );
+    let (mut consumer, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+
+    // The stand's payload is pushed to the consumer the moment it lands.
+    send_stream_data(&mut stand, sid as u32, b"BOOT OK\n").await;
+    let frame = next_consumer_frame(&mut consumer).await;
+    assert_eq!(frame["chunks"][0]["data"], to_hex(b"BOOT OK\n"));
+    assert_eq!(frame["cursor"], 0);
+
+    // A consumer write rides to the stand on the same socket.
+    consumer
+        .send(WsMessage::Text(
+            json!({ "data": to_hex(b"AT+VERSION\n") })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    match next_server_message(&mut stand).await.msg {
+        Some(pb::server_message::Msg::StreamData(data)) => match data.payload {
+            Some(pb::stream_data::Payload::Data(bytes)) => {
+                assert_eq!(&bytes[..], b"AT+VERSION\n")
+            }
+            other => panic!("expected byte data, got {other:?}"),
+        },
+        other => panic!("expected stream data, got {other:?}"),
+    }
+
+    // The last subscriber detaching closes the stream and frees the peripheral.
+    consumer.close(None).await.unwrap();
+    match next_server_message(&mut stand).await.msg {
+        Some(pb::server_message::Msg::StreamClose(close)) => {
+            assert_eq!(close.stream_id, sid as u32)
+        }
+        other => panic!("expected a stream close, got {other:?}"),
+    }
+
+    let response = client
+        .get(format!("{base}/streams/{sid}/data"))
+        .header("Authorization", format!("Bearer {session}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let sid2 = open_stream(&client, &base, &session, device_id, "uart0", None).await;
+    assert_ne!(sid2, sid); // no zombie busy — the same peripheral opens again
+}
+
+#[tokio::test]
+async fn writes_fail_and_streams_reopen_across_a_reconnect() {
+    let (base, ws_url) = spawn_app().await;
+    let client = reqwest::Client::new();
+    let (session, device_token) = register_login_device(&client, &base).await;
+    let devices: serde_json::Value = client
+        .get(format!("{base}/devices"))
+        .header("Authorization", format!("Bearer {session}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let device_id = devices[0]["id"].as_i64().unwrap();
+
+    let mut stand = connect_stand(&ws_url, &device_token).await;
+    let sid = open_stream(&client, &base, &session, device_id, "uart0", None).await;
+    match next_server_message(&mut stand).await.msg {
+        Some(pb::server_message::Msg::StreamOpen(open)) => {
+            assert_eq!(open.stream_id, sid as u32);
+            assert!(open.config.is_none()); // no baud — no config
+        }
+        other => panic!("expected a stream open, got {other:?}"),
+    }
+    stand.close(None).await.unwrap();
+
+    // The stream stays open, but writes need the live socket: 409.
+    let response = client
+        .post(format!("{base}/streams/{sid}/data"))
+        .header("Authorization", format!("Bearer {session}"))
+        .body("x")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+
+    // Reconnect: the backlog re-opens the stream on the stand.
+    let mut stand = connect_stand(&ws_url, &device_token).await;
+    match next_server_message(&mut stand).await.msg {
+        Some(pb::server_message::Msg::StreamOpen(open)) => {
+            assert_eq!(open.stream_id, sid as u32);
+            assert_eq!(open.peripheral, "uart0");
+        }
+        other => panic!("expected the backlog stream open, got {other:?}"),
+    }
 }

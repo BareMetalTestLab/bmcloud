@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 /// What may be queued for the socket loop to send.
 #[derive(Debug)]
@@ -39,6 +39,9 @@ pub struct AppState {
     ws_devices: Arc<Mutex<HashMap<i64, WsSocket>>>,
     /// When a device's socket last dropped (in-memory: a restart forgets it).
     ws_last_seen: Arc<Mutex<HashMap<i64, i64>>>,
+    /// Live consumer subscriptions per stream, woken on every appended chunk
+    /// and on close — the push behind the consumer WS face.
+    stream_subs: Arc<Mutex<HashMap<i64, Vec<Arc<Notify>>>>>,
     /// Overridden with a tiny value by tests of the idle rule.
     pub ws_idle_timeout: Duration,
 }
@@ -53,6 +56,7 @@ impl AppState {
             db: Arc::new(Mutex::new(conn)),
             ws_devices: Arc::new(Mutex::new(HashMap::new())),
             ws_last_seen: Arc::new(Mutex::new(HashMap::new())),
+            stream_subs: Arc::new(Mutex::new(HashMap::new())),
             ws_idle_timeout,
         }
     }
@@ -114,6 +118,49 @@ impl AppState {
             return None;
         }
         self.ws_last_seen.lock().unwrap().get(&device_id).copied()
+    }
+
+    /// Attach a consumer to a stream; `stream_unsubscribe` detaches it.
+    pub fn stream_subscribe(&self, stream_id: i64) -> Arc<Notify> {
+        let notify = Arc::new(Notify::new());
+        self.stream_subs
+            .lock()
+            .unwrap()
+            .entry(stream_id)
+            .or_default()
+            .push(notify.clone());
+        notify
+    }
+
+    /// Detach a consumer; `true` when it was the last subscriber of the stream.
+    pub fn stream_unsubscribe(&self, stream_id: i64, notify: &Arc<Notify>) -> bool {
+        let mut subs = self.stream_subs.lock().unwrap();
+        let last = subs.get_mut(&stream_id).is_some_and(|list| {
+            list.retain(|n| !Arc::ptr_eq(n, notify));
+            list.is_empty()
+        });
+        if last {
+            subs.remove(&stream_id);
+        }
+        last
+    }
+
+    /// Whether any consumer socket is attached to the stream right now.
+    pub fn stream_has_subscribers(&self, stream_id: i64) -> bool {
+        self.stream_subs
+            .lock()
+            .unwrap()
+            .get(&stream_id)
+            .is_some_and(|list| !list.is_empty())
+    }
+
+    /// Wake every live subscriber of the stream.
+    pub fn stream_notify(&self, stream_id: i64) {
+        if let Some(list) = self.stream_subs.lock().unwrap().get(&stream_id) {
+            for notify in list {
+                notify.notify_one();
+            }
+        }
     }
 
     /// False = no socket or its queue is full; the caller keeps the state (a job stays pending).
@@ -225,6 +272,22 @@ mod tests {
 
         assert!(state.ws_send(1, Message::Binary(Bytes::new())));
         assert!(!state.ws_send(1, Message::Binary(Bytes::new()))); // queue full
+    }
+
+    #[tokio::test]
+    async fn subscribers_are_woken_and_the_last_detach_is_reported() {
+        let state = AppState::new(rusqlite::Connection::open_in_memory().unwrap());
+        let a = state.stream_subscribe(1);
+        let b = state.stream_subscribe(1);
+
+        let waited = tokio::time::timeout(std::time::Duration::from_millis(100), a.notified());
+        state.stream_notify(1);
+        assert!(waited.await.is_ok());
+
+        assert!(!state.stream_unsubscribe(1, &a)); // b is still subscribed
+        state.stream_notify(1); // the remaining one stays reachable
+        assert!(state.stream_unsubscribe(1, &b)); // the last one ends the set
+        state.stream_notify(1); // nobody left — a no-op
     }
 
     #[test]

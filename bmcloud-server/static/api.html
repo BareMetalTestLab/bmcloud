@@ -142,6 +142,69 @@ Content-Type: application/octet-stream
 400 invalid firmware name    404 unknown or foreign device</pre>
         </div>
 
+        <h3>Peripheral streams - owner side</h3>
+
+        <div class="endpoint">
+            <p class="ep-head"><span class="method m-post">POST</span><code>/devices/{id}/streams</code> <span class="auth-tag">user</span></p>
+            <p>Open a peripheral. The server pushes a <code>StreamOpen</code> over the device
+                channel — baud rides its config for serial peripherities. Works offline too:
+                the stream row is created, and every reconnect re-opens it until closed
+                (the stand treats a repeated open as a reconfigure).</p>
+            <pre>{ "periph": "uart0", "baud": 115200 }
+
+201 → { "stream_id": 1, "periph": "uart0" }
+400 invalid peripheral name or baud    404 unknown or foreign device
+409 → { "error": "stream already open for this peripheral", "stream_id": 1, "live": false }</pre>
+            <p><code>live</code> tells whether a consumer socket is attached right now:
+                a row with <code>live: false</code> is orphaned (its session died without the
+                WS lease) and the owner may take the peripheral over — close that stream and
+                open again; the web terminal does this automatically.</p>
+        </div>
+
+        <div class="endpoint">
+            <p class="ep-head"><span class="method m-post">POST</span><code>/streams/{id}/data</code> <span class="auth-tag">user</span></p>
+            <p>Write bytes toward the DUT: the raw body (<code>application/octet-stream</code>)
+                rides the device channel as a <code>StreamData</code> frame. A live socket is
+                required — writes are not buffered for an offline stand.</p>
+            <pre>Content-Type: application/octet-stream
+AT+VERSION&#10;
+
+204    404 unknown or closed stream    409 device offline or not keeping up</pre>
+        </div>
+
+        <div class="endpoint">
+            <p class="ep-head"><span class="method m-get">GET</span><code>/streams/{id}/data?cursor=N</code> <span class="auth-tag">user</span></p>
+            <p>Read what the DUT sent: chunks with seq greater than the cursor; the response
+                carries the new cursor. <code>data</code> is hex. The server keeps the last 256
+                chunks per stream — a buffer, not an archive; a consumer reconnect continues
+                from its cursor.</p>
+            <pre>GET /streams/1/data?cursor=3
+
+200 → { "cursor": 5, "chunks": [ { "seq": 4, "data": "424f4f540a" }, { "seq": 5, "data": "4f4b0a" } ] }
+404 unknown or closed stream</pre>
+        </div>
+
+        <div class="endpoint">
+            <p class="ep-head"><span class="method m-delete">DELETE</span><code>/streams/{id}</code> <span class="auth-tag">user</span></p>
+            <p>Close the stream; the stand gets a <code>StreamClose</code>.</p>
+            <pre>204    404 unknown or closed stream</pre>
+        </div>
+
+        <div class="endpoint">
+            <p class="ep-head"><span class="method m-get">WS</span><code>/streams/{id}/ws</code> <span class="auth-tag">user</span></p>
+            <p>The live consumer face (what the web terminal uses): chunks are pushed as
+                JSON text frames the moment they land — the same shape the REST read returns;
+                the kept buffer is replayed first. Writes come back as
+                <code>{ "data": "hex" }</code>; errors arrive as <code>{ "error": "…" }</code>.
+                The server pings every 20 s. <b>The subscription is the lease:</b> when the
+                last subscriber's socket drops — tab closed, logout, network break — the
+                server closes the stream and the stand releases the peripheral.</p>
+            <pre>← {"cursor":0,"chunks":[{"seq":0,"data":"424f4f540a"}]}
+→ {"data":"41542b56455253494f4e0a"}          write toward the DUT
+← {"error":"device offline or not keeping up"}
+(close the socket → the stream closes, the stand gets StreamClose)</pre>
+        </div>
+
         <h3>Programmer side - device token</h3>
         <p>
             Mind the naming: <code>/device/{id}/…</code> above is the owner addressing a device by id,
@@ -161,9 +224,13 @@ Content-Type: application/octet-stream
                 the owner uploads firmware, and as a backlog of everything pending on every
                 reconnect — at-least-once, the stand dedupes by job_id. A <code>job_report</code>
                 with <code>FLASHING</code> claims the job (re-send it during a long flash to refresh
-                the 10-minute watchdog), <code>DONE</code> / <code>FAILED</code> finish it. State
-                reporting and job delivery live only here — the old REST polling/report/state
-                endpoints are gone.</p>
+                the 10-minute watchdog), <code>DONE</code> / <code>FAILED</code> finish it. Peripheral
+                streams ride the same socket: <code>StreamOpen</code> is pushed when the owner opens
+                a stream and again on every reconnect while it stays open, consumer writes travel
+                as <code>StreamData</code>, and the stand's <code>StreamData</code> frames append to
+                the stream's cursor buffer (byte flows only for now — CAN frames and events come
+                at later stages). State reporting, job delivery and stream pickup live only here —
+                the old REST polling/report/state/stream endpoints are gone.</p>
             <pre>→ DeviceMessage{ capabilities: { protocol_version: 1, firmware_version: "stand-0.3.1",
                                         peripherals: ["uart0", "rs232_0", "can0"] } }
 ← ServerMessage{ ack: { for_kind: "capabilities" } }
@@ -180,7 +247,12 @@ Content-Type: application/octet-stream
 ← ServerMessage{ transfer_end: { transfer_id: 1 } }          stand verifies sha256 + size
 → DeviceMessage{ job_report: { job_id: 42, status: JOB_FLASHING } }
 ← ServerMessage{ ack: { for_kind: "job_report" } }
-→ DeviceMessage{ job_report: { job_id: 42, status: JOB_DONE } }</pre>
+→ DeviceMessage{ job_report: { job_id: 42, status: JOB_DONE } }
+
+← ServerMessage{ stream_open: { stream_id: 1, peripheral: "uart0", config: { uart: { baud: 115200 } } } }
+← ServerMessage{ stream_data: { stream_id: 1, data: "AT+VERSION&#10;" } }      consumer write → DUT
+→ DeviceMessage{ stream_data: { stream_id: 1, timestamp_us: …, data: "VERSION=1.2.3&#10;" } }   DUT → cursor buffer
+← ServerMessage{ stream_close: { stream_id: 1 } }</pre>
         </div>
 
         <h3>The flash loop</h3>

@@ -25,9 +25,7 @@ use devices::{device_create, device_delete, device_get_state, device_list, devic
 
 use firmwares::{list_jobs, upload_firmware_and_create_job};
 
-use streams::{
-    device_stream_in, device_stream_out, stream_close, stream_open, stream_read, stream_write,
-};
+use streams::{stream_close, stream_open, stream_read, stream_write, stream_ws_connect};
 
 use device_ws::device_ws_connect;
 
@@ -52,10 +50,7 @@ pub fn router(state: AppState) -> Router {
         .route("/devices/{id}/streams", post(stream_open))
         .route("/streams/{id}", delete(stream_close))
         .route("/streams/{id}/data", get(stream_read).post(stream_write))
-        .route(
-            "/device/stream/{id}/data",
-            get(device_stream_out).post(device_stream_in),
-        )
+        .route("/streams/{id}/ws", get(stream_ws_connect))
         .fallback_service(ServeDir::new(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/static"

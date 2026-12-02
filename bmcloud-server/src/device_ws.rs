@@ -2,6 +2,7 @@ use crate::auth::{AuthDevice, unix_now};
 use crate::firmwares;
 use crate::pb::{self, Ack, DeviceMessage, Error, ServerMessage};
 use crate::state::{AppState, Outbound};
+use crate::streams;
 
 use axum::{
     body::Bytes,
@@ -45,7 +46,7 @@ async fn device_socket(state: AppState, device: AuthDevice, mut socket: WebSocke
     // The live socket is the liveness truth; the idle rule below kills dead ones.
     let handle = state.ws_connect(device.id, unix_now(), tx.clone());
     let mut transfers = Transfers::default();
-    enqueue_pending_jobs(&state, device.id, &tx);
+    enqueue_backlog(&state, device.id, &tx);
     // Dropped here: rx closes once a newer socket replaces this one, ending this loop.
     drop(tx);
 
@@ -56,7 +57,7 @@ async fn device_socket(state: AppState, device: AuthDevice, mut socket: WebSocke
     loop {
         tokio::select! {
             _ = &mut idle => break, // silence — the stand is gone
-            // Server-initiated pushes (jobs now, stream commands later).
+            // Server-initiated pushes: jobs, stream commands.
             out = rx.recv() => {
                 let Some(out) = out else { break };
                 match out {
@@ -85,7 +86,8 @@ async fn device_socket(state: AppState, device: AuthDevice, mut socket: WebSocke
                 if matches!(msg, Message::Ping(_) | Message::Pong(_)) {
                     continue;
                 }
-                // Tech debt (stage 1): blocking DB lock in async context — fix before stream frames ride this socket.
+                // Tech debt (stage 1): blocking DB lock in async context — stream frames ride
+                // it now too; fine at terminal scale, must move off before real volumes.
                 match handle_message(&state, &device, msg, &mut transfers) {
                     Handled::Close => break,
                     Handled::Silent => {}
@@ -104,17 +106,24 @@ async fn device_socket(state: AppState, device: AuthDevice, mut socket: WebSocke
     state.ws_disconnect(device.id, handle);
 }
 
-/// Pending jobs go out right after (re)connect; at-least-once, the stand dedupes by job_id.
-fn enqueue_pending_jobs(state: &AppState, device_id: i64, tx: &mpsc::Sender<Outbound>) {
-    match firmwares::pending_job_pushes(state, device_id) {
-        Ok(pushes) => {
-            for out in pushes {
-                if tx.try_send(out).is_err() {
-                    break; // queue full — the rest stays pending
-                }
-            }
+/// The reconnect backlog: pending jobs first (at-least-once, the stand
+/// dedupes by job_id), then re-opens for every stream still open.
+fn enqueue_backlog(state: &AppState, device_id: i64, tx: &mpsc::Sender<Outbound>) {
+    let mut backlog = match firmwares::pending_job_pushes(state, device_id) {
+        Ok(pushes) => pushes,
+        Err(e) => {
+            eprintln!("device ws: pending jobs lookup failed: {e}");
+            Vec::new()
         }
-        Err(e) => eprintln!("device ws: pending jobs lookup failed: {e}"),
+    };
+    match streams::open_stream_pushes(state, device_id) {
+        Ok(frames) => backlog.extend(frames.into_iter().map(Outbound::Frame)),
+        Err(e) => eprintln!("device ws: open streams lookup failed: {e}"),
+    }
+    for out in backlog {
+        if tx.try_send(out).is_err() {
+            break; // queue full — the rest waits for the next reconnect
+        }
     }
 }
 
@@ -178,6 +187,20 @@ fn handle_message(
             transfers.on_ack(&ack);
             Handled::Silent
         }
+        // Byte flows only for now; CAN frames and events arrive at later stages.
+        Some(pb::device_message::Msg::StreamData(data)) => match &data.payload {
+            Some(pb::stream_data::Payload::Data(bytes)) => {
+                match streams::apply_stream_data(state, device.id, data.stream_id, bytes) {
+                    Ok(true) => Handled::Silent,
+                    Ok(false) => Handled::Reply(encode(error("stream not found"))),
+                    Err(e) => {
+                        eprintln!("device ws: stream data append failed: {e}");
+                        Handled::Reply(encode(error("internal error")))
+                    }
+                }
+            }
+            _ => Handled::Reply(encode(error("unsupported stream payload"))),
+        },
         _ => Handled::Reply(encode(error("unrecognized message"))),
     }
 }
@@ -660,7 +683,7 @@ mod tests {
     // --------------------------------------------------- the push backlog
 
     #[test]
-    fn backlog_pushes_pending_jobs_oldest_first() {
+    fn backlog_pushes_pending_jobs_then_open_streams() {
         let state = setup();
         {
             let conn = state.db.lock().unwrap();
@@ -668,10 +691,16 @@ mod tests {
             seed_job(&conn, "pending"); // id 1
             seed_job(&conn, "flashing"); // id 2: claimed, not the backlog's business
             seed_job(&conn, "pending"); // id 3
+            conn.execute(
+                "INSERT INTO streams (device_id, peripheral, baud, created_at)
+                 VALUES (1, 'uart0', 115200, 1)",
+                [],
+            )
+            .unwrap();
         }
 
         let (tx, mut rx) = mpsc::channel(WS_PUSH_QUEUE);
-        enqueue_pending_jobs(&state, 1, &tx);
+        enqueue_backlog(&state, 1, &tx);
 
         use sha2::Digest as _;
         let digest = sha2::Sha256::digest([1u8]);
@@ -692,6 +721,23 @@ mod tests {
                 }
                 other => panic!("expected a job push, got {other:?}"),
             }
+        }
+
+        let Outbound::Frame(Message::Binary(bytes)) = rx.try_recv().unwrap() else {
+            panic!("expected a stream open push");
+        };
+        match ServerMessage::decode(bytes.as_ref()).unwrap().msg {
+            Some(pb::server_message::Msg::StreamOpen(open)) => {
+                assert_eq!(open.stream_id, 1);
+                assert_eq!(open.peripheral, "uart0");
+                assert!(matches!(
+                    open.config,
+                    Some(pb::stream_open::Config::Uart(pb::UartConfig {
+                        baud: 115200
+                    }))
+                ));
+            }
+            other => panic!("expected a stream open, got {other:?}"),
         }
         assert!(rx.try_recv().is_err()); // nothing else in the queue
     }

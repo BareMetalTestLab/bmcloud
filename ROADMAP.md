@@ -40,7 +40,7 @@ WSS (see ARCHITECTURE.md, "Three channels").
       as a backlog on reconnect, at-least-once), the stand answers
       `JobReport` (FLASHING claims + refreshes the watchdog, DONE/FAILED
       finish); the REST job/state endpoints are removed
-- [ ] Wire format — protobuf; the contract lives in
+- [x] Wire format — protobuf; the contract lives in
       [bmcloud-proto](https://github.com/BareMetalTestLab/bmcloud-proto)
       (a git submodule, pinned tags): one envelope per WSS binary frame,
       `DeviceMessage` / `ServerMessage`, payload types `bytes`, `can_frame`,
@@ -51,10 +51,20 @@ WSS (see ARCHITECTURE.md, "Three channels").
       the transfer from byte 0 (the still-pending job is re-pushed). The
       stand speaks WSS only; artifacts in the opposite direction come at
       stage 3
+- [x] Streams over the device channel: `StreamOpen` pushed on open and
+      re-pushed on every reconnect while the stream stays open (the stand
+      reconfigures), consumer writes travel as `StreamData`, stand payloads
+      append to the cursor buffer — byte flows only, CAN frames and events
+      later; the device-side stream REST endpoints and `out_pending` are
+      removed (writes need a live socket: 409 offline)
+- [x] Consumer WS face `/streams/{id}/ws`: chunks pushed as they land
+      (buffer replayed first), writes ride back as hex frames; the
+      subscription is the interim lease — the last subscriber detaching
+      closes the stream and frees the peripheral on the stand
 - [ ] Tech debt: `device_ws.rs` takes a blocking DB mutex inside the async
-      socket loop — fine for capabilities/job reports, must be moved off
-      the async context (spawn_blocking or a dedicated DB task) before
-      stream frames ride this connection
+      socket loop — stream frames ride it now too, fine at terminal scale,
+      must be moved off the async context (spawn_blocking or a dedicated
+      DB task) before real volumes
 - [ ] PC agent (Linux, the same logic as the stand firmware): local
       `ttyUSB`, `socketcan`, TCP — into streams
 - [ ] Leases: acquire / release / timeout / 409 + Retry-After
