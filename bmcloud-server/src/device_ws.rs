@@ -28,7 +28,9 @@ use tokio::time::{Instant, sleep};
 const WS_PUSH_QUEUE: usize = 32;
 
 /// Firmware chunk size and the unacked-chunk window of a transfer.
-const CHUNK: usize = 16 * 1024;
+/// CHUNK mirrors nanopb.options (TransferChunk.data max_size) — the stand's
+/// static receive buffer is sized by it.
+const CHUNK: usize = 8 * 1024;
 const WINDOW_CHUNKS: u64 = 16;
 
 static TRANSFER_SEQ: AtomicU32 = AtomicU32::new(1);

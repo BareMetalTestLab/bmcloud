@@ -241,7 +241,7 @@ AT+VERSION&#10;
 ← ServerMessage{ job: { job_id: 42, firmware: { firmware_id: 7, size: 262144,
                           sha256: "9f2b…" } } }                pushed, + on reconnect
 ← ServerMessage{ transfer_begin: { transfer_id: 1, total_size: 262144, sha256: "9f2b…" } }
-← ServerMessage{ transfer_chunk: { transfer_id: 1, offset: 0, data: …16 KB… } }
+← ServerMessage{ transfer_chunk: { transfer_id: 1, offset: 0, data: …8 KB… } }
 → DeviceMessage{ transfer_ack: { transfer_id: 1, received_bytes: 16384 } }   per chunk, cumulative
 ← ServerMessage{ transfer_chunk: … }   window: 16 chunks past the last ack
 ← ServerMessage{ transfer_end: { transfer_id: 1 } }          stand verifies sha256 + size
@@ -258,7 +258,7 @@ AT+VERSION&#10;
         <h3>The flash loop</h3>
         <pre class="flow">owner    POST /device/{id}/flash?name=app.bin    job → pending
          ← WS  job { job_id, firmware: { size, sha256 } } + transfer_begin/chunks/end
-device   → WS  transfer_ack { received_bytes }    cumulative; window = 16 chunks of 16 KB
+device   → WS  transfer_ack { received_bytes }    cumulative; window = 16 chunks of 8 KB
          — break → the pending job is re-pushed on reconnect, transfer restarts from byte 0
 device   → WS  job_report { FLASHING }            pending → flashing (after sha256 verified; re-send refreshes the watchdog)
 device   → WS  job_report { DONE | FAILED }       flashing → done | failed</pre>

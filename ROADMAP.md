@@ -46,7 +46,9 @@ WSS (see ARCHITECTURE.md, "Three channels").
       `DeviceMessage` / `ServerMessage`, payload types `bytes`, `can_frame`,
       `event` (events are laid in now, they will be needed at stage 3)
 - [x] Blob transfers over the same WSS: firmware rides the socket after the
-      Job push — 16 KB chunks, a sliding window on cumulative acks, sha256 +
+      Job push — 8 KB chunks (the stand's static nanopb buffer is sized by
+      it; was 16 KB, narrowed to spare MCU RAM), a sliding window on
+      cumulative acks, sha256 +
       size verified by the stand before flashing. A dropped socket restarts
       the transfer from byte 0 (the still-pending job is re-pushed). The
       stand speaks WSS only; artifacts in the opposite direction come at
