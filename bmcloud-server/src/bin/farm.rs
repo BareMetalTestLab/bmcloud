@@ -1,11 +1,31 @@
-use rand::{RngExt, rng};
-use serde_json::json;
-use tokio::time::{Duration, interval};
+use bmcloud_server::pb::{self, DeviceMessage, ServerMessage};
 
-const BASE: &str = "http://localhost:80";
+use futures_util::{SinkExt, StreamExt};
+
+use prost::Message as _;
+
+use serde_json::json;
+
+use sha2::{Digest, Sha256};
+
+use tokio::time::{Duration, interval, sleep};
+
+use tokio_tungstenite::MaybeTlsStream;
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+use std::collections::HashMap;
+
 const EMAIL: &str = "farmer@bmcloud.local";
 const PASSWORD: &str = "Farmer1!x";
 const COUNT: usize = 10;
+
+fn base() -> String {
+    std::env::var("BMCLOUD_URL").unwrap_or_else(|_| "http://localhost:80".into())
+}
+
+type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
 #[tokio::main]
 async fn main() {
@@ -13,7 +33,7 @@ async fn main() {
 
     // 1. User with farm: 409 = "already exist" - it's not error
     let resp = client
-        .post(format!("{BASE}/register"))
+        .post(format!("{}/register", base()))
         .json(&json!({ "email": EMAIL, "password": PASSWORD }))
         .send()
         .await
@@ -24,7 +44,7 @@ async fn main() {
     }
 
     let resp = client
-        .post(format!("{BASE}/login"))
+        .post(format!("{}/login", base()))
         .json(&json!({ "email": EMAIL, "password": PASSWORD }))
         .send()
         .await
@@ -37,7 +57,7 @@ async fn main() {
     let mut tokens = Vec::new();
     for i in 1..=COUNT {
         let resp = client
-            .post(format!("{BASE}/devices"))
+            .post(format!("{}/devices", base()))
             .header("Authorization", format!("Bearer {session}"))
             .json(&json!({ "name": format!("esp32-sim-{i:02}") }))
             .send()
@@ -49,40 +69,211 @@ async fn main() {
     }
     println!("создано устройств: {}", tokens.len());
 
-    // 3. Each device is separate task
+    // 3. Each device is a WSS stand with its own socket
     for (i, token) in tokens.into_iter().enumerate() {
-        let client = client.clone();
         tokio::spawn(async move {
-            let states = ["online", "busy", "online", "error", "offline"];
-            let period = 2 + (i % 5) as u64;
-            let mut ticker = interval(Duration::from_secs(period));
             loop {
-                ticker.tick().await;
-                let state = states[rng().random_range(0..states.len())];
-                let resp = client
-                    .post(format!("{BASE}/device/state"))
-                    .header("Authorization", format!("Bearer {token}"))
-                    .json(&json!({ "state": state }))
-                    .send()
-                    .await;
-                match resp {
-                    Ok(r) if r.status() == 204 => {}
-                    other => {
-                        eprintln!(
-                            "esp32-sim-{:02}: failed post ({:?}), device is stopping",
-                            i + 1,
-                            other
-                        );
-                        return;
-                    }
+                if let Err(e) = stand(i, &token).await {
+                    eprintln!("esp32-sim-{:02}: {e}, reconnect in 3 s", i + 1);
+                    sleep(Duration::from_secs(3)).await;
                 }
             }
         });
     }
 
-    println!("farm is running: {COUNT} devices respond every 2–6 s");
+    println!("farm is running: {COUNT} stands on WSS, ping every 5 s");
     println!("open http://localhost:3000 and login {EMAIL} / {PASSWORD}");
     println!("Ctrl+C - to stop");
     tokio::signal::ctrl_c().await.unwrap();
     println!("farm has been stopped");
+}
+
+async fn stand(i: usize, token: &str) -> Result<(), String> {
+    let mut request = format!("{}/device/ws", base().replacen("http", "ws", 1))
+        .into_client_request()
+        .map_err(|e| e.to_string())?;
+    request
+        .headers_mut()
+        .insert("Authorization", format!("Bearer {token}").parse().unwrap());
+    let (mut socket, _) = tokio_tungstenite::connect_async(request)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    send(
+        &mut socket,
+        DeviceMessage {
+            msg: Some(pb::device_message::Msg::Capabilities(pb::Capabilities {
+                protocol_version: 1,
+                firmware_version: format!("sim-{}", i + 1),
+                peripherals: vec!["uart0".into(), "rs232_0".into(), "can0".into()],
+            })),
+        },
+    )
+    .await?;
+
+    let mut ticker = interval(Duration::from_secs(5));
+    ticker.tick().await; // the first tick fires immediately
+    // The firmware of the last pushed job, collected from transfer chunks.
+    let mut job: Option<(u64, pb::Firmware)> = None;
+    let mut receiving: Vec<u8> = Vec::new();
+    let mut transfer_id: u32 = 0;
+    // Open streams: stream_id → peripheral.
+    let mut streams: HashMap<u32, String> = HashMap::new();
+    loop {
+        tokio::select! {
+            _ = ticker.tick() => {
+                // Liveness: a WS ping; tungstenite on the server answers by itself.
+                socket
+                    .send(WsMessage::Ping(Vec::new().into()))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                // Fake DUT output: a line per open stream every tick, esp-log style.
+                for (&sid, periph) in &streams {
+                    let line = format!("\x1b[0;36mesp32-sim-{:02} {periph}: tick\x1b[0m\n", i + 1);
+                    send(&mut socket, stream_data(sid, line.into_bytes())).await?;
+                }
+            }
+            frame = socket.next() => {
+                let bytes = match frame {
+                    Some(Ok(WsMessage::Binary(bytes))) => bytes,
+                    Some(Ok(_)) => continue,
+                    Some(Err(e)) => return Err(e.to_string()),
+                    None => return Err("socket closed".into()),
+                };
+                match ServerMessage::decode(bytes.as_ref()).ok().and_then(|m| m.msg) {
+                    Some(pb::server_message::Msg::Job(push)) => {
+                        job = push.firmware.map(|fw| (push.job_id, fw));
+                    }
+                    Some(pb::server_message::Msg::TransferBegin(t)) => {
+                        receiving.clear(); // a new Begin always resets
+                        receiving.reserve(t.total_size as usize);
+                        transfer_id = t.transfer_id;
+                    }
+                    Some(pb::server_message::Msg::TransferChunk(c)) => {
+                        if c.transfer_id == transfer_id {
+                            receiving.extend_from_slice(&c.data);
+                            send(&mut socket, DeviceMessage {
+                                msg: Some(pb::device_message::Msg::TransferAck(pb::TransferAck {
+                                    transfer_id,
+                                    received_bytes: receiving.len() as u64,
+                                })),
+                            })
+                            .await?;
+                        }
+                    }
+                    Some(pb::server_message::Msg::TransferEnd(e)) => {
+                        if e.transfer_id == transfer_id
+                            && let Some((job_id, fw)) = job.take()
+                        {
+                            flash(i, &mut socket, job_id, &fw, &receiving).await?;
+                        }
+                    }
+                    Some(pb::server_message::Msg::StreamOpen(open)) => {
+                        println!(
+                            "esp32-sim-{:02}: stream {} open on {}",
+                            i + 1,
+                            open.stream_id,
+                            open.peripheral
+                        );
+                        streams.insert(open.stream_id, open.peripheral.clone());
+                    }
+                    Some(pb::server_message::Msg::StreamClose(close)) => {
+                        if streams.remove(&close.stream_id).is_some() {
+                            println!("esp32-sim-{:02}: stream {} closed", i + 1, close.stream_id);
+                        }
+                    }
+                    Some(pb::server_message::Msg::StreamData(data)) => {
+                        if let Some(pb::stream_data::Payload::Data(bytes)) = &data.payload
+                            && streams.contains_key(&data.stream_id)
+                        {
+                            // Echo back: the round trip shows up in the REST read.
+                            println!(
+                                "esp32-sim-{:02}: stream {} ← {} bytes: {:?}",
+                                i + 1,
+                                data.stream_id,
+                                bytes.len(),
+                                String::from_utf8_lossy(bytes)
+                            );
+                            let echo = stream_data(data.stream_id, bytes.clone());
+                            send(&mut socket, echo).await?;
+                        }
+                    }
+                    Some(pb::server_message::Msg::Error(e)) => {
+                        eprintln!("esp32-sim-{:02}: server error: {}", i + 1, e.text)
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+async fn flash(
+    i: usize,
+    socket: &mut Socket,
+    job_id: u64,
+    firmware: &pb::Firmware,
+    bytes: &[u8],
+) -> Result<(), String> {
+    let verified =
+        bytes.len() as u64 == firmware.size && Sha256::digest(bytes)[..] == firmware.sha256[..];
+    let result = if verified {
+        report(socket, job_id, pb::job_report::Status::JobFlashing, "").await?;
+        sleep(Duration::from_secs(1)).await; // pretend to flash
+        println!(
+            "esp32-sim-{:02}: job {} flashed ({} bytes)",
+            i + 1,
+            job_id,
+            bytes.len()
+        );
+        (pb::job_report::Status::JobDone, String::new())
+    } else {
+        (
+            pb::job_report::Status::JobFailed,
+            "size or sha256 mismatch".into(),
+        )
+    };
+    report(socket, job_id, result.0, &result.1).await
+}
+
+async fn report(
+    socket: &mut Socket,
+    job_id: u64,
+    status: pb::job_report::Status,
+    error: &str,
+) -> Result<(), String> {
+    send(
+        socket,
+        DeviceMessage {
+            msg: Some(pb::device_message::Msg::JobReport(pb::JobReport {
+                job_id,
+                status: status as i32,
+                error: error.to_string(),
+            })),
+        },
+    )
+    .await
+}
+
+async fn send(socket: &mut Socket, msg: DeviceMessage) -> Result<(), String> {
+    let mut buf = Vec::new();
+    msg.encode(&mut buf).unwrap();
+    socket
+        .send(WsMessage::Binary(buf.into()))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+fn stream_data(stream_id: u32, data: Vec<u8>) -> DeviceMessage {
+    let timestamp_us = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_micros() as u64)
+        .unwrap_or(0);
+    DeviceMessage {
+        msg: Some(pb::device_message::Msg::StreamData(pb::StreamData {
+            stream_id,
+            timestamp_us,
+            payload: Some(pb::stream_data::Payload::Data(data)),
+        })),
+    }
 }

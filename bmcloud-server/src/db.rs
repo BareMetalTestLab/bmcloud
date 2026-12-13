@@ -59,15 +59,6 @@ fn create_schema(conn: &Connection) -> rusqlite::Result<()> {
     )?;
 
     conn.execute(
-        "CREATE TABLE IF NOT EXISTS device_state (
-            device_id INTEGER PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE,
-            state TEXT NOT NULL CHECK (state IN ('offline','online','error','busy')),
-            updated_at INTEGER NOT NULL
-        )",
-        [],
-    )?;
-
-    conn.execute(
         "CREATE TABLE IF NOT EXISTS device_peripherals (
             device_id INTEGER NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
             name TEXT NOT NULL,
@@ -109,8 +100,7 @@ fn create_schema(conn: &Connection) -> rusqlite::Result<()> {
             baud INTEGER,
             created_at INTEGER NOT NULL,
             closed_at INTEGER,
-            next_seq INTEGER NOT NULL DEFAULT 0,
-            out_pending BLOB NOT NULL DEFAULT X''
+            next_seq INTEGER NOT NULL DEFAULT 0
         )",
         [],
     )?;

@@ -12,6 +12,7 @@
     <nav class="tabs">
         <a class="tab active" href="/">Dashboard</a>
         <a class="tab" href="/api.html">API</a>
+        <button id="logout-btn" hidden>Logout</button>
     </nav>
 
     <section id="auth">
@@ -26,10 +27,7 @@
     </section>
 
     <section id="panel" hidden>
-        <h2>My devices</h2>
-        <p>
-            <button id="logout-btn">Logout</button>
-        </p>
+        <h2>Account and devices</h2>
         <p>
             <button id="api-token-btn">Generate API token</button>
         </p>
@@ -53,19 +51,37 @@
                 <span id="copy-msg"></span>
             </p>
         </div>
-        <p id="msg"></p>
-        <table id="devices" hidden>
+        <p id="msg" hidden></p>
+    </section>
+
+    <section id="monitoring-panel" hidden>
+        <h2>Monitoring</h2>
+        <p id="mon-summary" class="mon-summary"></p>
+        <table id="mon-table">
             <thead>
                 <tr>
-                    <th>id</th>
-                    <th>name</th>
+                    <th>device</th>
                     <th>state</th>
-                    <th>updated at</th>
+                    <th>last seen</th>
+                    <th>peripherals</th>
+                    <th>last job</th>
                     <th></th>
                 </tr>
             </thead>
-            <tbody id="devices-body"></tbody>
+            <tbody id="mon-body"></tbody>
         </table>
+    </section>
+
+    <section id="stream-panel" hidden>
+        <h2>Terminal</h2>
+        <p id="stream-title" class="mon-summary"></p>
+        <pre id="stream-out"></pre>
+        <p class="stream-controls">
+            <input id="stream-input" placeholder="send a line to the device">
+            <button id="stream-send-btn">Send</button>
+            <button id="stream-close-btn">Close</button>
+        </p>
+        <p id="stream-msg" class="mon-summary"></p>
     </section>
 
     <section id="jobs-panel" hidden>

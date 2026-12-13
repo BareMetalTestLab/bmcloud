@@ -54,7 +54,7 @@ impl RegisterRequest {
         if !(self.email.contains('@') && self.email.contains('.')) {
             return Err(AppError::InvalidEmail);
         }
-        if self.password.chars().any(|c| !c.is_ascii()) {
+        if !self.password.is_ascii() {
             return Err(AppError::PasswordHasNonAscii);
         }
         if self.password.chars().count() < 8 {
@@ -150,7 +150,7 @@ fn current_user(state: &AppState, headers: &HeaderMap) -> Result<AuthUser, AppEr
             })
         },
     ) {
-        Ok(user) => return Ok(user),
+        Ok(user) => Ok(user),
         Err(rusqlite::Error::QueryReturnedNoRows) => Err(AppError::Unauthorized),
         Err(e) => Err(e.into()),
     }

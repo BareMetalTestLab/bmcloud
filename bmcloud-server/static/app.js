@@ -4,8 +4,6 @@ const emailInput = document.getElementById('email');
 const passwordInput = document.getElementById('password');
 const authMsg = document.getElementById('auth-msg');
 const msg = document.getElementById('msg');
-const table = document.getElementById('devices');
-const tbody = document.getElementById('devices-body');
 const newDeviceInput = document.getElementById('new-device-name');
 const addDeviceBtn = document.getElementById('add-device-btn');
 const newTokenBox = document.getElementById('new-token');
@@ -25,6 +23,16 @@ const flashDeviceSelect = document.getElementById('flash-device');
 const firmwareFileInput = document.getElementById('firmware-file');
 const firmwareFileName = document.getElementById('firmware-file-name');
 const flashBtn = document.getElementById('flash-btn');
+const monPanel = document.getElementById('monitoring-panel');
+const monSummary = document.getElementById('mon-summary');
+const monBody = document.getElementById('mon-body');
+const streamPanel = document.getElementById('stream-panel');
+const streamTitle = document.getElementById('stream-title');
+const streamOut = document.getElementById('stream-out');
+const streamInput = document.getElementById('stream-input');
+const streamSendBtn = document.getElementById('stream-send-btn');
+const streamCloseBtn = document.getElementById('stream-close-btn');
+const streamMsg = document.getElementById('stream-msg');
 
 async function api(path, method, body) {
     const headers = {};
@@ -34,6 +42,11 @@ async function api(path, method, body) {
         headers,
         body: body === undefined ? undefined : JSON.stringify(body)
     });
+}
+
+function setMsg(text) {
+    msg.textContent = text;
+    msg.hidden = text === '';
 }
 
 function authError(text) {
@@ -77,13 +90,15 @@ async function doLogin() {
 let pollTimer = null;
 let editing = null; // id of the device whose name is currently being renamed
 let devicesById = new Map(); // last known devices, to resolve names in the jobs table
+let lastJobs = []; // last known jobs, for the monitoring view
 
 async function poll() {
     try {
         await load();
         await loadJobs();
+        renderMonitoring();
     } catch (e) {
-        msg.textContent = 'Server unreachable';
+        setMsg('Server unreachable');
     }
     pollTimer = setTimeout(poll, 5000); // schedule the next poll only after this one finishes
 }
@@ -91,22 +106,27 @@ async function poll() {
 function enter() {
     passwordInput.value = '';
     authSection.hidden = true;
+    document.getElementById('logout-btn').hidden = false;
     panelSection.hidden = false;
+    monPanel.hidden = false;
     jobsPanel.hidden = false;
     pollTimer = setTimeout(poll, 0)
 }
 
 async function doLogout() {
+    await closeStream();
     await api('/logout', 'POST');
+    document.getElementById('logout-btn').hidden = true;
     authSection.hidden = false;
     panelSection.hidden = true;
+    monPanel.hidden = true;
+    monSummary.textContent = '';
+    monBody.replaceChildren();
     jobsPanel.hidden = true;
-    table.hidden = true;
-    tbody.replaceChildren();
     jobsTable.hidden = true;
     jobsBody.replaceChildren();
     newTokenBox.hidden = true;
-    msg.textContent = '';
+    setMsg('');
     jobsMsg.textContent = '';
     firmwareFileInput.value = '';
     renderFileName();
@@ -128,11 +148,12 @@ function timeAgo(unixSec) {
 }
 
 async function load() {
-    if (editing !== null) return; // do not re-render the device table while renaming
+    if (editing !== null) return; // do not refresh devices while a rename is active
     const resp = await api('/devices', 'GET');
     if (resp.status === 401) {
         authSection.hidden = false;
         panelSection.hidden = true;
+        monPanel.hidden = true;
         jobsPanel.hidden = true;
         authError('Session expired, log in again');
         return;
@@ -140,36 +161,6 @@ async function load() {
     const devices = await resp.json();
     devicesById = new Map(devices.map((d) => [d.id, d]));
     renderDeviceSelect(devices);
-    msg.textContent = devices.length === 0 ? 'No devices yet' : '';
-    table.hidden = false;
-    tbody.replaceChildren();
-    for (const d of devices) {
-        const tr = document.createElement('tr');
-        tr.className = d.state;
-
-        const idTd = document.createElement('td');
-        idTd.textContent = d.id;
-        tr.appendChild(idTd);
-
-        const nameTd = document.createElement('td');
-        nameTd.appendChild(makeNameSpan(d));
-        tr.appendChild(nameTd);
-
-        for (const value of [d.state, timeAgo(d.updated_at)]) {
-            const td = document.createElement('td');
-            td.textContent = value;
-            tr.appendChild(td);
-        }
-        const actions = document.createElement('td');
-        const del = document.createElement('button');
-        del.textContent = '✕';
-        del.title = 'delete device';
-        del.className = 'device-del';
-        del.addEventListener('click', () => deleteDevice(d.id, del));
-        actions.appendChild(del);
-        tr.appendChild(actions);
-        tbody.appendChild(tr);
-    }
 }
 
 function makeNameSpan(d) {
@@ -216,10 +207,10 @@ function finishRename(id, oldName, input) {
     input.replaceWith(makeNameSpan({ id, name: newName }));
     api('/device/' + id, 'PATCH', { name: newName })
         .then((resp) => {
-            msg.textContent = resp.status === 204 ? '' : 'Failed to rename device ' + id;
+            setMsg(resp.status === 204 ? '' : 'Failed to rename device ' + id);
         })
         .catch(() => {
-            msg.textContent = 'Server unreachable';
+            setMsg('Server unreachable');
         });
 }
 
@@ -228,14 +219,15 @@ async function deleteDevice(id, btn) {
     try {
         const resp = await api('/device/' + id, 'DELETE');
         if (resp.status === 204) {
-            msg.textContent = '';
+            setMsg('');
             await load();
             await loadJobs();
+            renderMonitoring();
             return;
         }
-        msg.textContent = 'Failed to delete device ' + id;
+        setMsg('Failed to delete device ' + id);
     } catch (e) {
-        msg.textContent = 'Server unreachable';
+        setMsg('Server unreachable');
     } finally {
         btn.disabled = false;
     }
@@ -244,7 +236,7 @@ async function deleteDevice(id, btn) {
 async function createDevice() {
     const name = newDeviceInput.value.trim();
     if (name === '') {
-        msg.textContent = 'Enter a device name';
+        setMsg('Enter a device name');
         newDeviceInput.focus();
         return;
     }
@@ -253,7 +245,7 @@ async function createDevice() {
         const resp = await api('/devices', 'POST', { name });
         if (resp.status === 201) {
             const body = await resp.json(); // { device, token } - the token is never shown again
-            msg.textContent = '';
+            setMsg('');
             newDeviceInput.value = '';
             newTokenName.textContent = body.device.name;
             newTokenValue.textContent = body.token;
@@ -262,9 +254,9 @@ async function createDevice() {
             return;
         }
         const err = await resp.json().catch(() => null);
-        msg.textContent = err ? err.error : 'Failed to create device';
+        setMsg(err ? err.error : 'Failed to create device');
     } catch (e) {
-        msg.textContent = 'Server unreachable';
+        setMsg('Server unreachable');
     } finally {
         addDeviceBtn.disabled = false;
     }
@@ -275,11 +267,13 @@ async function loadJobs() {
     if (resp.status === 401) {
         authSection.hidden = false;
         panelSection.hidden = true;
+        monPanel.hidden = true;
         jobsPanel.hidden = true;
         authError('Session expired, log in again');
         return;
     }
     const jobs = await resp.json();
+    lastJobs = jobs;
     jobsMsg.textContent = jobs.length === 0 ? 'No jobs yet' : '';
     jobsTable.hidden = false;
     jobsBody.replaceChildren();
@@ -311,6 +305,107 @@ async function loadJobs() {
     }
 }
 
+// The monitoring view is derived from the same polls as the CRUD tables:
+// devicesById (the latest /devices) and lastJobs (the latest /jobs).
+function renderMonitoring() {
+    if (editing !== null) return; // do not rebuild the table while a rename is active
+    const devices = [...devicesById.values()];
+    if (devices.length === 0) {
+        monSummary.textContent = 'No devices yet';
+        monBody.replaceChildren();
+        return;
+    }
+    const online = devices.filter((d) => d.ws_connected_since !== null).length;
+    monSummary.textContent = online + '/' + devices.length + ' online';
+
+    // jobs come newest first - the first one per device is its last job
+    const lastJob = new Map();
+    for (const j of lastJobs) {
+        if (!lastJob.has(j.device_id)) lastJob.set(j.device_id, j);
+    }
+
+    monBody.replaceChildren();
+    for (const d of devices) {
+        const tr = document.createElement('tr');
+
+        const nameTd = document.createElement('td');
+        nameTd.appendChild(makeNameSpan(d));
+        tr.appendChild(nameTd);
+
+        const stateTd = document.createElement('td');
+        stateTd.textContent = d.state;
+        stateTd.className = d.state;
+        tr.appendChild(stateTd);
+
+        tr.appendChild(makeSeenCell(d));
+        tr.appendChild(makePeripheralsCell(d));
+        tr.appendChild(makeLastJobCell(lastJob.get(d.id)));
+        tr.appendChild(makeDeleteCell(d));
+        monBody.appendChild(tr);
+    }
+}
+
+// Online shows no time; offline shows when the socket last dropped.
+function makeSeenCell(d) {
+    const td = document.createElement('td');
+    if (d.ws_connected_since !== null) {
+        const dot = document.createElement('span');
+        dot.className = 'ws-dot on';
+        td.title = 'socket live since ' + timeAgo(d.ws_connected_since);
+        td.appendChild(dot);
+        return td;
+    }
+    td.textContent = d.last_seen === null ? '—' : timeAgo(d.last_seen);
+    return td;
+}
+
+function makeDeleteCell(d) {
+    const td = document.createElement('td');
+    const del = document.createElement('button');
+    del.textContent = '✕';
+    del.title = 'delete device';
+    del.className = 'device-del';
+    del.addEventListener('click', () => deleteDevice(d.id, del));
+    td.appendChild(del);
+    return td;
+}
+
+function makePeripheralsCell(d) {
+    const td = document.createElement('td');
+    if (d.peripherals.length === 0) {
+        td.textContent = '—';
+        td.className = 'muted';
+        return td;
+    }
+    for (const p of d.peripherals) {
+        const chip = document.createElement('button');
+        chip.type = 'button';
+        chip.className = 'peri';
+        chip.textContent = p;
+        chip.title = 'open a stream';
+        if (stream && stream.deviceId === d.id && stream.periph === p) chip.classList.add('on');
+        chip.addEventListener('click', () => openStream(d.id, p));
+        td.appendChild(chip);
+    }
+    return td;
+}
+
+function makeLastJobCell(j) {
+    const td = document.createElement('td');
+    if (!j) {
+        td.textContent = '—';
+        td.className = 'muted';
+        return td;
+    }
+    const status = document.createElement('span');
+    status.textContent = j.status;
+    status.className = j.status; // reuses the job status colors
+    td.appendChild(status);
+    td.appendChild(document.createTextNode(' · ' + j.fw_name + ' · ' + timeAgo(j.updated_at)));
+    if (j.error) td.title = j.error;
+    return td;
+}
+
 // Rebuilt on every devices refresh; keeps the current selection if the device still exists.
 function renderDeviceSelect(devices) {
     const prev = flashDeviceSelect.value;
@@ -324,6 +419,180 @@ function renderDeviceSelect(devices) {
     if (prev !== '' && devices.some((d) => String(d.id) === prev)) {
         flashDeviceSelect.value = prev;
     }
+}
+
+// -------------------------------------------------------------- stream terminal
+
+// The one stream the terminal panel follows: { id, deviceId, periph, ws }.
+// The WS subscription is the lease: dropping it (Close, tab, logout) closes
+// the stream on the server and releases the peripheral on the stand.
+let stream = null;
+const streamDecoder = new TextDecoder(); // lossy: invalid UTF-8 becomes U+FFFD, the log stays readable
+
+function setStreamMsg(text) {
+    streamMsg.textContent = text;
+}
+
+async function openStream(deviceId, periph) {
+    if (stream && stream.deviceId === deviceId && stream.periph === periph) {
+        streamPanel.hidden = false; // already open - just bring the panel up
+        streamInput.focus();
+        return;
+    }
+    if (stream) await closeStream(); // one terminal at a time - switching closes the old one
+    try {
+        let resp = await api('/devices/' + deviceId + '/streams', 'POST', { periph });
+        if (resp.status === 409) {
+            const err = await resp.json().catch(() => null);
+            // an orphaned row (a session that died without its WS lease) is taken over
+            if (err && err.stream_id !== undefined && !err.live) {
+                await api('/streams/' + err.stream_id, 'DELETE').catch(() => null);
+                resp = await api('/devices/' + deviceId + '/streams', 'POST', { periph });
+            }
+        }
+        if (resp.status !== 201) {
+            const err = await resp.json().catch(() => null);
+            setMsg(err ? err.error : 'Failed to open ' + periph);
+            return;
+        }
+        const body = await resp.json();
+
+        const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+        const ws = new WebSocket(proto + '://' + location.host + '/streams/' + body.stream_id + '/ws');
+        stream = { id: body.stream_id, deviceId, periph, ws };
+        ws.onmessage = (e) => onStreamFrame(e);
+        ws.onclose = () => onStreamClosed(body.stream_id);
+
+        const name = devicesById.get(deviceId)?.name ?? '#' + deviceId;
+        streamTitle.textContent = name + ' · ' + periph + ' · stream #' + body.stream_id;
+        streamOut.textContent = '';
+        ansiFg = null; // the color state of the previous stream must not leak in
+        ansiBold = false;
+        setStreamMsg(devicesById.get(deviceId)?.state === 'offline'
+            ? 'device offline - the stream opens on its reconnect'
+            : '');
+        streamPanel.hidden = false;
+        streamInput.focus();
+        renderMonitoring(); // light up the chip of the active stream
+    } catch (e) {
+        setMsg('Server unreachable');
+    }
+}
+
+function onStreamFrame(e) {
+    if (!stream) return;
+    let frame;
+    try {
+        frame = JSON.parse(e.data);
+    } catch (err) {
+        return;
+    }
+    if (frame.error) {
+        setStreamMsg(frame.error);
+        return;
+    }
+    if (!frame.chunks) return;
+    appendChunks(frame.chunks);
+    setStreamMsg('');
+}
+
+// An unexpected drop: the panel stays with its log; the chip click reopens.
+function onStreamClosed(id) {
+    if (!stream || stream.id !== id) return; // a close of an already-replaced terminal
+    stream = null;
+    setStreamMsg('stream closed');
+    // the server closes the row on the drop; this covers a socket that never attached
+    api('/streams/' + id, 'DELETE').catch(() => null);
+    renderMonitoring();
+}
+
+function appendChunks(chunks) {
+    if (chunks.length === 0) return;
+    let text = '';
+    for (const c of chunks) {
+        // stream:true keeps multi-byte characters split across chunks decodable
+        text += streamDecoder.decode(hexToBytes(c.data), { stream: true });
+    }
+    text += streamDecoder.decode(); // flush
+    appendRendered(text);
+}
+
+// ANSI SGR state persists across chunks — a color holds until the next reset,
+// exactly like in a real terminal.
+let ansiFg = null;
+let ansiBold = false;
+
+function applySgr(codes) {
+    if (codes === '') codes = '0';
+    for (const code of codes.split(';')) {
+        if (code === '0') {
+            ansiFg = null;
+            ansiBold = false;
+        } else if (code === '1') {
+            ansiBold = true;
+        } else if (code === '22') {
+            ansiBold = false;
+        } else if ((code >= '30' && code <= '37') || (code >= '90' && code <= '97')) {
+            ansiFg = code;
+        } else if (code === '39') {
+            ansiFg = null;
+        }
+    }
+}
+
+function appendRendered(text) {
+    for (const part of text.split(/(\x1b\[[0-9;]*m)/)) {
+        if (part === '') continue;
+        if (part.startsWith('\x1b[')) {
+            applySgr(part.slice(2, -1));
+            continue;
+        }
+        const span = document.createElement('span');
+        span.className = (ansiBold ? 'ansi-bold ' : '') + (ansiFg ? 'ansi-fg' + ansiFg : '');
+        // other CSI sequences (cursor moves, clears) are dropped; CRLF folds to LF
+        span.textContent = part.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '').replace(/\r\n?/g, '\n');
+        streamOut.appendChild(span);
+    }
+    while (streamOut.childNodes.length > 2000) streamOut.removeChild(streamOut.firstChild);
+    streamOut.scrollTop = streamOut.scrollHeight;
+}
+
+function hexToBytes(hex) {
+    const out = new Uint8Array(hex.length / 2);
+    for (let i = 0; i < out.length; i++) {
+        out[i] = parseInt(hex.substring(i * 2, i * 2 + 2), 16);
+    }
+    return out;
+}
+
+function bytesToHex(bytes) {
+    let hex = '';
+    for (const b of bytes) hex += b.toString(16).padStart(2, '0');
+    return hex;
+}
+
+function sendStream() {
+    if (!stream || streamInput.value === '') return;
+    try {
+        stream.ws.send(JSON.stringify({ data: bytesToHex(new TextEncoder().encode(streamInput.value + '\n')) }));
+        streamInput.value = '';
+        setStreamMsg(''); // failures arrive as error frames
+    } catch (e) {
+        setStreamMsg('send failed');
+    }
+    streamInput.focus();
+}
+
+async function closeStream() {
+    const s = stream;
+    if (!s) return;
+    stream = null; // this terminal's onclose becomes a no-op
+    try { s.ws.close(); } catch (e) { /* already dead */ }
+    streamPanel.hidden = true;
+    // The server closes the row on the socket drop; DELETE is the synchronous
+    // belt-and-braces so the peripheral frees up even before that lands.
+    try { await api('/streams/' + s.id, 'DELETE'); } catch (e) { /* already gone */ }
+    renderMonitoring();
 }
 
 // The flash endpoint takes the raw file as the body and its name in the query -
@@ -413,9 +682,9 @@ async function createApiToken() {
             apiTokenBox.hidden = false;
             return;
         }
-        msg.textContent = 'Failed to generate API token';
+        setMsg('Failed to generate API token');
     } catch (e) {
-        msg.textContent = 'Server unreachable';
+        setMsg('Server unreachable');
     } finally {
         apiTokenBtn.disabled = false;
     }
@@ -430,6 +699,14 @@ apiTokenBtn.addEventListener('click', createApiToken);
 document.getElementById('copy-api-token-btn').addEventListener('click', copyApiToken);
 flashBtn.addEventListener('click', createJob);
 firmwareFileInput.addEventListener('change', renderFileName);
+streamSendBtn.addEventListener('click', sendStream);
+streamCloseBtn.addEventListener('click', closeStream);
+streamInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+        e.preventDefault();
+        sendStream();
+    }
+});
 renderFileName();
 newDeviceInput.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {

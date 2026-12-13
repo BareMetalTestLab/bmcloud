@@ -167,7 +167,7 @@ async fn root_returns_dashboard_html() {
             .starts_with("text/html")
     );
     let body = response.text().await.unwrap();
-    assert!(body.contains("My devices"));
+    assert!(body.contains("Account and devices"));
     assert!(body.contains("app.js"));
 }
 
@@ -297,12 +297,12 @@ async fn device_create_returns_201_and_device_can_be_listed() {
     let body: serde_json::Value = response.json().await.unwrap();
     let devices = body.as_array().unwrap();
     assert_eq!(devices.len(), 2);
-    assert_eq!(devices.get(0).unwrap()["name"], "device_1_name");
+    assert_eq!(devices[0]["name"], "device_1_name");
     assert_eq!(devices.get(1).unwrap()["name"], "device_2_name");
     assert!(devices[0].get("token").is_none());
 
     // 4. Delete the first device
-    let device_id = devices.get(0).unwrap()["id"].clone();
+    let device_id = devices[0]["id"].clone();
     let response = reqwest::Client::new()
         .delete(format!("{base}/device/{device_id}"))
         .header("Authorization", format!("Bearer {token}"))
@@ -322,7 +322,7 @@ async fn device_create_returns_201_and_device_can_be_listed() {
     let body: serde_json::Value = response.json().await.unwrap();
     let devices = body.as_array().unwrap();
     assert_eq!(devices.len(), 1);
-    assert_eq!(devices.get(0).unwrap()["name"], "device_2_name");
+    assert_eq!(devices[0]["name"], "device_2_name");
 }
 
 #[tokio::test]
@@ -416,203 +416,6 @@ async fn devices_of_other_users_are_invisible() {
 }
 
 #[tokio::test]
-async fn device_can_authenticate_with_its_token() {
-    let base = spawn_app().await;
-    let client = reqwest::Client::new();
-
-    let token = register_and_login(&client, &base, "anna@mail.ru").await;
-
-    // 1. Create a device and remember its device token
-    let response = client
-        .post(format!("{base}/devices"))
-        .header("Authorization", format!("Bearer {token}"))
-        .json(&json!({ "name": "esp32-dev" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 201);
-    let body: serde_json::Value = response.json().await.unwrap();
-    let device_token = body["token"].as_str().unwrap().to_string();
-
-    // 2. The device authenticates with its token (204 = report accepted)
-    let response = client
-        .post(format!("{base}/device/state"))
-        .header("Authorization", format!("Bearer {device_token}"))
-        .json(&json!({ "state": "online" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::NO_CONTENT);
-}
-
-#[tokio::test]
-async fn unknown_device_token_returns_401() {
-    let base = spawn_app().await;
-
-    let response = reqwest::Client::new()
-        .post(format!("{base}/device/state"))
-        .header("Authorization", "Bearer not-a-real-token")
-        .json(&json!({ "state": "online" }))
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-}
-
-#[tokio::test]
-async fn user_token_is_not_a_device_token() {
-    let base = spawn_app().await;
-    let client = reqwest::Client::new();
-
-    let token = register_and_login(&client, &base, "anna@mail.ru").await;
-
-    let response = reqwest::Client::new()
-        .post(format!("{base}/device/state"))
-        .header("Authorization", format!("Bearer {token}"))
-        .json(&json!({ "state": "online" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-}
-
-#[tokio::test]
-async fn deleted_device_token_stops_working() {
-    let base = spawn_app().await;
-    let client = reqwest::Client::new();
-
-    let token = register_and_login(&client, &base, "anna@mail.ru").await;
-
-    let response = client
-        .post(format!("{base}/devices"))
-        .header("Authorization", format!("Bearer {token}"))
-        .json(&json!({ "name": "esp32-dev" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::CREATED);
-    let body: serde_json::Value = response.json().await.unwrap();
-    let device_id = body["device"]["id"].as_i64().unwrap();
-    let device_token = body["token"].as_str().unwrap().to_string();
-
-    let response = client
-        .delete(format!("{base}/device/{device_id}"))
-        .header("Authorization", format!("Bearer {token}"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::NO_CONTENT);
-
-    let response = client
-        .post(format!("{base}/device/state"))
-        .header("Authorization", format!("Bearer {device_token}"))
-        .json(&json!({ "state": "online" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-}
-
-#[tokio::test]
-async fn device_reports_state_and_owner_reads_it() {
-    let base = spawn_app().await;
-    let client = reqwest::Client::new();
-
-    let token = register_and_login(&client, &base, "anna@mail.ru").await;
-
-    // 1. Create a device
-    let response = client
-        .post(format!("{base}/devices"))
-        .header("Authorization", format!("Bearer {token}"))
-        .json(&json!({ "name": "esp32-dev" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::CREATED);
-    let body: serde_json::Value = response.json().await.unwrap();
-    let device_id = body["device"]["id"].as_i64().unwrap();
-    let device_token = body["token"].as_str().unwrap().to_string();
-
-    // 2. Device reports "online"
-    let response = client
-        .post(format!("{base}/device/state"))
-        .header("Authorization", format!("Bearer {device_token}"))
-        .json(&json!({ "state": "online" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::NO_CONTENT);
-
-    // 3. Device reports again, overwriting the state (UPSERT)
-    let response = client
-        .post(format!("{base}/device/state"))
-        .header("Authorization", format!("Bearer {device_token}"))
-        .json(&json!({ "state": "busy" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::NO_CONTENT);
-
-    // 4. Owner reads the latest state
-    let response = client
-        .get(format!("{base}/device/{device_id}/state"))
-        .header("Authorization", format!("Bearer {token}"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let body: serde_json::Value = response.json().await.unwrap();
-    assert_eq!(body["state"], "busy");
-    assert!(body["updated_at"].is_i64());
-}
-
-#[tokio::test]
-async fn device_poll_marks_it_online_in_dashboard() {
-    let base = spawn_app().await;
-    let client = reqwest::Client::new();
-    let token = register_and_login(&client, &base, "anna@mail.ru").await;
-
-    let response = client
-        .post(format!("{base}/devices"))
-        .header("Authorization", format!("Bearer {token}"))
-        .json(&json!({ "name": "esp32-dev" }))
-        .send()
-        .await
-        .unwrap();
-    let body: serde_json::Value = response.json().await.unwrap();
-    let device_token = body["token"].as_str().unwrap().to_string();
-
-    // never polled yet - offline
-    let response = client
-        .get(format!("{base}/devices"))
-        .header("Authorization", format!("Bearer {token}"))
-        .send()
-        .await
-        .unwrap();
-    let devices: serde_json::Value = response.json().await.unwrap();
-    assert_eq!(devices[0]["state"], "offline");
-
-    // the poll is a ping (404 = no work, but the device is alive)
-    let response = client
-        .get(format!("{base}/device/job"))
-        .header("Authorization", format!("Bearer {device_token}"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
-
-    let response = client
-        .get(format!("{base}/devices"))
-        .header("Authorization", format!("Bearer {token}"))
-        .send()
-        .await
-        .unwrap();
-    let devices: serde_json::Value = response.json().await.unwrap();
-    assert_eq!(devices[0]["state"], "online");
-}
-
-#[tokio::test]
 async fn state_of_foreign_device_returns_404() {
     let base = spawn_app().await;
     let client = reqwest::Client::new();
@@ -620,7 +423,7 @@ async fn state_of_foreign_device_returns_404() {
     let token_a = register_and_login(&client, &base, "anna@mail.ru").await;
     let token_b = register_and_login(&client, &base, "paul@mail.ru").await;
 
-    // A creates a device and reports a state
+    // A creates a device
     let response = client
         .post(format!("{base}/devices"))
         .header("Authorization", format!("Bearer {token_a}"))
@@ -630,15 +433,6 @@ async fn state_of_foreign_device_returns_404() {
         .unwrap();
     let body: serde_json::Value = response.json().await.unwrap();
     let device_id = body["device"]["id"].as_i64().unwrap();
-    let device_token = body["token"].as_str().unwrap().to_string();
-
-    client
-        .post(format!("{base}/device/state"))
-        .header("Authorization", format!("Bearer {device_token}"))
-        .json(&json!({ "state": "online" }))
-        .send()
-        .await
-        .unwrap();
 
     // B cannot read it
     let response = client
@@ -648,23 +442,6 @@ async fn state_of_foreign_device_returns_404() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
-}
-
-#[tokio::test]
-async fn user_token_cannot_report_state() {
-    let base = spawn_app().await;
-
-    let token = register_and_login(&reqwest::Client::new(), &base, "anna@mail.ru").await;
-
-    let response = reqwest::Client::new()
-        .post(format!("{base}/device/state"))
-        .header("Authorization", format!("Bearer {token}"))
-        .json(&json!({ "state": "fake" }))
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]
@@ -682,49 +459,6 @@ async fn state_without_report_returns_404() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
-}
-
-#[tokio::test]
-async fn empty_state_returns_400() {
-    let base = spawn_app().await;
-
-    let client = reqwest::Client::new();
-
-    let token = register_and_login(&client, &base, "anna@mail.ru").await;
-
-    // A creates a device
-    let response = client
-        .post(format!("{base}/devices"))
-        .header("Authorization", format!("Bearer {token}"))
-        .json(&json!({ "name": "anna-esp32" }))
-        .send()
-        .await
-        .unwrap();
-    let body: serde_json::Value = response.json().await.unwrap();
-    let device_token = body["token"].as_str().unwrap().to_string();
-
-    let response = client
-        .post(format!("{base}/device/state"))
-        .header("Authorization", format!("Bearer {device_token}"))
-        .json(&json!({ "state": "     " }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    let body: serde_json::Value = response.json().await.unwrap();
-    assert_eq!(
-        body["error"],
-        "invalid device state, expected offline|online|error|busy"
-    );
-
-    let response = client
-        .post(format!("{base}/device/state"))
-        .header("Authorization", format!("Bearer {device_token}"))
-        .json(&json!({ "state": "sleeping" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
@@ -787,7 +521,7 @@ async fn rename_with_invalid_token_returns_401() {
 
     let response = client
         .patch(format!("{base}/device/{device_id}"))
-        .header("Authorization", format!("Bearer invlaid-token"))
+        .header("Authorization", "Bearer invlaid-token")
         .json(&json!({ "name": "anna-esp32-c5" }))
         .send()
         .await
@@ -936,91 +670,4 @@ async fn api_token_generation_requires_authentication() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-}
-
-#[tokio::test]
-async fn firmware_travels_to_device_and_back() {
-    let base = spawn_app().await;
-    let client = reqwest::Client::new();
-    let token = register_and_login(&client, &base, "anna@mail.ru").await;
-
-    // device (= programmer)
-    let resp = client
-        .post(format!("{base}/devices"))
-        .header("Authorization", format!("Bearer {token}"))
-        .json(&json!({ "name": "blackmagic-c5" }))
-        .send()
-        .await
-        .unwrap();
-    let body: serde_json::Value = resp.json().await.unwrap();
-    let device_id = body["device"]["id"].as_i64().unwrap();
-    let device_token = body["token"].as_str().unwrap().to_string();
-
-    // 1. upload: just body + name in query
-    let firmware: Vec<u8> = (0..1024).map(|i| (i % 251) as u8).collect();
-    let resp = client
-        .post(format!("{base}/device/{device_id}/flash?name=app.bin"))
-        .header("Content-Type", "application/octet-stream")
-        .header("Authorization", format!("Bearer {token}"))
-        .body(firmware.clone())
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::CREATED);
-    let fw: serde_json::Value = resp.json().await.unwrap();
-    let firmware_id = fw["firmware_id"].as_i64().unwrap();
-    assert_eq!(fw["size"], 1024);
-
-    // 2. programmer get the task
-    let resp = client
-        .get(format!("{base}/device/job"))
-        .header("Authorization", format!("Bearer {device_token}"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let job: serde_json::Value = resp.json().await.unwrap();
-    let job_id = job["job_id"].as_i64().unwrap();
-    assert_eq!(job["firmware_id"], firmware_id);
-
-    // 3. repeat poll - there is not tasks
-    let resp = client
-        .get(format!("{base}/device/job"))
-        .header("Authorization", format!("Bearer {device_token}"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-
-    // 4. download - the same bytes
-    let resp = client
-        .get(format!("{base}/device/firmware/{firmware_id}"))
-        .header("Authorization", format!("Bearer {device_token}"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let bytes = resp.bytes().await.unwrap();
-    assert_eq!(&bytes[..], &firmware[..]);
-
-    // 5. success report
-    let resp = client
-        .post(format!("{base}/device/job/{job_id}"))
-        .header("Authorization", format!("Bearer {device_token}"))
-        .json(&json!({ "status": "done" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
-
-    // 6. user got done
-    let resp = client
-        .get(format!("{base}/jobs"))
-        .header("Authorization", format!("Bearer {token}"))
-        .send()
-        .await
-        .unwrap();
-    let jobs: serde_json::Value = resp.json().await.unwrap();
-    assert_eq!(jobs[0]["status"], "done");
-    assert_eq!(jobs[0]["fw_name"], "app.bin");
 }
