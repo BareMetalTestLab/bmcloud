@@ -68,9 +68,9 @@
         cmd: >-
           tar -czf {{ playbook_dir }}/bmcloud-src.tar.gz
           --exclude=bmcloud-server/target
-          --exclude=bmcloud-server/.git
           --exclude=bmcloud-server/bmcloud.db
-          -C {{ playbook_dir }}/.. bmcloud-server
+          --exclude=bmcloud-proto/.git
+          -C {{ playbook_dir }}/.. bmcloud-server bmcloud-proto
       delegate_to: localhost
       changed_when: false
 

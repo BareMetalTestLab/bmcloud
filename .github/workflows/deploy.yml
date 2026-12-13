@@ -54,8 +54,10 @@ jobs:
       group: deploy-bmcloud
       cancel-in-progress: false
     steps:
-      - name: Checkout
+      - name: Checkout (with the proto submodule)
         uses: actions/checkout@v4
+        with:
+          submodules: recursive
 
       - name: Ensure Ansible is installed
         run: |
