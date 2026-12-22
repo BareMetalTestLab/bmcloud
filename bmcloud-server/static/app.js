@@ -301,7 +301,34 @@ async function loadJobs() {
         errTd.textContent = j.error ?? '';
         tr.appendChild(errTd);
 
+        const delTd = document.createElement('td');
+        const del = document.createElement('button');
+        del.textContent = '✕';
+        del.title = 'delete job';
+        del.className = 'device-del';
+        del.addEventListener('click', () => deleteJob(j.job_id, del));
+        delTd.appendChild(del);
+        tr.appendChild(delTd);
+
         jobsBody.appendChild(tr);
+    }
+}
+
+async function deleteJob(id, btn) {
+    btn.disabled = true;
+    try {
+        const resp = await api('/job/' + id, 'DELETE');
+        if (resp.status === 204) {
+            setMsg('');
+            await loadJobs();
+            renderMonitoring(); // lastJobs feeds the "last job" cell there
+            return;
+        }
+        setMsg('Failed to delete job ' + id);
+    } catch (e) {
+        setMsg('Server unreachable');
+    } finally {
+        btn.disabled = false;
     }
 }
 

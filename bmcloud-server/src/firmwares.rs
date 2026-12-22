@@ -164,6 +164,28 @@ pub fn apply_job_report(
     Ok(updated == 1)
 }
 
+/// Any status is deletable: a pending job is never pushed (the reconnect
+/// backlog reads the table), a report for a deleted job is answered with
+/// "job not found" on the device channel.
+pub async fn delete_job(
+    State(state): State<AppState>,
+    Path(job_id): Path<i64>,
+    user: AuthUser,
+) -> Result<StatusCode, AppError> {
+    let db = state.db.lock().unwrap();
+
+    let deleted = db.execute(
+        "DELETE FROM flash_jobs WHERE id = ?1
+         AND device_id IN (SELECT id FROM devices WHERE user_id = ?2)",
+        params![job_id, user.id],
+    )?;
+
+    if deleted == 0 {
+        return Err(AppError::NotFound);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
 pub async fn list_jobs(
     State(state): State<AppState>,
     user: AuthUser,
@@ -391,6 +413,57 @@ mod tests {
             .unwrap();
         assert_eq!(status, "failed");
         assert_eq!(error, None);
+    }
+
+    #[tokio::test]
+    async fn owner_deletes_their_job() {
+        let state = AppState::new(db::init_memory().unwrap());
+        {
+            let conn = state.db.lock().unwrap();
+            silent_device_job(&conn);
+        }
+
+        delete_job(State(state.clone()), Path(1), owner())
+            .await
+            .unwrap();
+
+        let conn = state.db.lock().unwrap();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM flash_jobs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[tokio::test]
+    async fn foreign_or_unknown_job_is_not_deleted() {
+        let state = AppState::new(db::init_memory().unwrap());
+        {
+            let conn = state.db.lock().unwrap();
+            silent_device_job(&conn); // belongs to user 1
+        }
+
+        let stranger = AuthUser {
+            id: 2,
+            email: "b@mail.ru".to_string(),
+        };
+        assert_eq!(
+            delete_job(State(state.clone()), Path(1), stranger)
+                .await
+                .unwrap_err(),
+            AppError::NotFound
+        );
+        assert_eq!(
+            delete_job(State(state.clone()), Path(99), owner())
+                .await
+                .unwrap_err(),
+            AppError::NotFound
+        );
+
+        let conn = state.db.lock().unwrap();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM flash_jobs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
     }
 
     #[test]

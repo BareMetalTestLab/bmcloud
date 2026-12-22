@@ -23,7 +23,7 @@ use axum::{
 
 use devices::{device_create, device_delete, device_get_state, device_list, device_rename};
 
-use firmwares::{list_jobs, upload_firmware_and_create_job};
+use firmwares::{delete_job, list_jobs, upload_firmware_and_create_job};
 
 use streams::{stream_close, stream_open, stream_read, stream_write, stream_ws_connect};
 
@@ -42,6 +42,7 @@ pub fn router(state: AppState) -> Router {
         .route("/me", get(me))
         .route("/api-token", post(api_token_create))
         .route("/jobs", get(list_jobs))
+        .route("/job/{id}", delete(delete_job))
         .route("/devices", get(device_list).post(device_create))
         .route("/device/{id}", delete(device_delete).patch(device_rename))
         .route("/device/{id}/state", get(device_get_state))

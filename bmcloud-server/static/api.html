@@ -130,6 +130,14 @@ GET /me  with "Authorization: Bearer bm_9f3a…"  → 200</pre>
         </div>
 
         <div class="endpoint">
+            <p class="ep-head"><span class="method m-delete">DELETE</span><code>/job/{id}</code> <span class="auth-tag">user</span></p>
+            <p>Delete a job, any status. A pending job is never pushed to the stand (the reconnect
+                backlog reads the table); a report for a deleted job is answered with
+                "job not found" on the device channel.</p>
+            <pre>204    404 unknown or foreign job</pre>
+        </div>
+
+        <div class="endpoint">
             <p class="ep-head"><span class="method m-post">POST</span><code>/device/{id}/flash?name=app.bin</code> <span class="auth-tag">user</span></p>
             <p>Upload a firmware and queue a flash job for the device in one request.
                 The body is the raw file (<code>Content-Type: application/octet-stream</code>),
