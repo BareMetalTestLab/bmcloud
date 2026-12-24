@@ -98,14 +98,6 @@
         owner: "{{ app_user }}"
         mode: "0750"
 
-    - name: Wipe the database once for the flash_jobs.self_update schema change
-      # REMOVE THIS TASK after the deploy below has run once — otherwise
-      # every later deploy wipes the DB. Stand tokens die with it: every
-      # stand must be re-registered (new tokens) afterwards.
-      ansible.builtin.file:
-        path: "{{ app_root }}/data/bmcloud.db"
-        state: absent
-
     - name: Install environment file (systemd EnvironmentFile)
       ansible.builtin.template:
         src: bmcloud.env.j2
