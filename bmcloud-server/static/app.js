@@ -20,6 +20,7 @@ const jobsTable = document.getElementById('jobs');
 const jobsBody = document.getElementById('jobs-body');
 const jobsMsg = document.getElementById('jobs-msg');
 const flashDeviceSelect = document.getElementById('flash-device');
+const flashSelfInput = document.getElementById('flash-self');
 const firmwareFileInput = document.getElementById('firmware-file');
 const firmwareFileName = document.getElementById('firmware-file-name');
 const flashBtn = document.getElementById('flash-btn');
@@ -292,6 +293,10 @@ async function loadJobs() {
         fwTd.textContent = j.fw_name;
         tr.appendChild(fwTd);
 
+        const targetTd = document.createElement('td');
+        targetTd.textContent = j.self_update ? 'stand' : 'dut';
+        tr.appendChild(targetTd);
+
         const statusTd = document.createElement('td');
         statusTd.textContent = j.status;
         statusTd.className = j.status;
@@ -428,7 +433,8 @@ function makeLastJobCell(j) {
     status.textContent = j.status;
     status.className = j.status; // reuses the job status colors
     td.appendChild(status);
-    td.appendChild(document.createTextNode(' · ' + j.fw_name + ' · ' + timeAgo(j.updated_at)));
+    const target = j.self_update ? 'stand: ' + j.fw_name : j.fw_name;
+    td.appendChild(document.createTextNode(' · ' + target + ' · ' + timeAgo(j.updated_at)));
     if (j.error) td.title = j.error;
     return td;
 }
@@ -637,13 +643,16 @@ async function createJob() {
     }
     flashBtn.disabled = true;
     try {
-        const resp = await fetch('/device/' + deviceId + '/flash?name=' + encodeURIComponent(file.name), {
+        let url = '/device/' + deviceId + '/flash?name=' + encodeURIComponent(file.name);
+        if (flashSelfInput.checked) url += '&self_update=true';
+        const resp = await fetch(url, {
             method: 'POST',
             headers: { 'Content-Type': 'application/octet-stream' },
             body: file
         });
         if (resp.status === 201) {
             jobsMsg.textContent = '';
+            flashSelfInput.checked = false;
             firmwareFileInput.value = '';
             renderFileName();
             await loadJobs();

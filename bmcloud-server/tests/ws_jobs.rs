@@ -95,9 +95,16 @@ async fn upload_firmware(
     session: &str,
     device_id: i64,
     body: Vec<u8>,
+    self_update: bool,
 ) -> serde_json::Value {
+    let url = format!("{base}/device/{device_id}/flash?name=app.bin");
+    let url = if self_update {
+        format!("{url}&self_update=true")
+    } else {
+        url
+    };
     let response = client
-        .post(format!("{base}/device/{device_id}/flash?name=app.bin"))
+        .post(url)
         .header("Content-Type", "application/octet-stream")
         .header("Authorization", format!("Bearer {session}"))
         .body(body)
@@ -265,7 +272,7 @@ async fn job_is_pushed_reported_and_backlogged_over_ws() {
     //    window, so the tail rides on transfer acks.
     let mut stand = connect_stand(&ws_url, &device_token).await;
     let firmware: Vec<u8> = (0..300 * 1024).map(|i| (i % 251) as u8).collect();
-    let flash = upload_firmware(&client, &base, &session, device_id, firmware.clone()).await;
+    let flash = upload_firmware(&client, &base, &session, device_id, firmware.clone(), false).await;
     let job_id = flash["job_id"].as_i64().unwrap() as u64;
 
     let pushed = next_server_message(&mut stand).await;
@@ -315,7 +322,7 @@ async fn job_is_pushed_reported_and_backlogged_over_ws() {
 
     // 4. A job queued while the stand was away rides the reconnect backlog.
     stand.close(None).await.unwrap();
-    let flash2 = upload_firmware(&client, &base, &session, device_id, vec![1, 2, 3]).await;
+    let flash2 = upload_firmware(&client, &base, &session, device_id, vec![1, 2, 3], false).await;
     let job2_id = flash2["job_id"].as_i64().unwrap() as u64;
 
     let mut stand = connect_stand(&ws_url, &device_token).await;
@@ -327,6 +334,53 @@ async fn job_is_pushed_reported_and_backlogged_over_ws() {
     assert_eq!(bytes2, vec![1, 2, 3]);
     send_report(&mut stand, job2_id, pb::job_report::Status::JobDone).await;
     let _ = next_server_message(&mut stand).await; // ack
+}
+
+#[tokio::test]
+async fn self_update_job_is_marked_end_to_end() {
+    let (base, ws_url) = spawn_app().await;
+    let client = reqwest::Client::new();
+    let (session, device_token) = register_login_device(&client, &base).await;
+    let devices: serde_json::Value = client
+        .get(format!("{base}/devices"))
+        .header("Authorization", format!("Bearer {session}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let device_id = devices[0]["id"].as_i64().unwrap();
+
+    let mut stand = connect_stand(&ws_url, &device_token).await;
+    let flash = upload_firmware(&client, &base, &session, device_id, vec![5], true).await;
+    let job_id = flash["job_id"].as_i64().unwrap() as u64;
+    assert_eq!(flash["self_update"], true);
+
+    // the pushed job tells the stand to flash itself
+    match next_server_message(&mut stand).await.msg {
+        Some(pb::server_message::Msg::Job(job)) => {
+            assert_eq!(job.job_id, job_id);
+            assert!(job.self_update);
+        }
+        other => panic!("expected a job push, got {other:?}"),
+    }
+    let (bytes, _) = receive_firmware(&mut stand).await;
+    assert_eq!(bytes, vec![5]);
+    send_report(&mut stand, job_id, pb::job_report::Status::JobDone).await;
+    let _ = next_server_message(&mut stand).await; // ack
+
+    // and the job list shows the target
+    let jobs: serde_json::Value = client
+        .get(format!("{base}/jobs"))
+        .header("Authorization", format!("Bearer {session}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(jobs[0]["self_update"], true);
 }
 
 #[tokio::test]
@@ -347,7 +401,7 @@ async fn interrupted_transfer_restarts_from_byte_zero() {
 
     let mut stand = connect_stand(&ws_url, &device_token).await;
     let firmware: Vec<u8> = (0..40 * 1024).map(|i| (i % 199) as u8).collect();
-    let flash = upload_firmware(&client, &base, &session, device_id, firmware.clone()).await;
+    let flash = upload_firmware(&client, &base, &session, device_id, firmware.clone(), false).await;
     let job_id = flash["job_id"].as_i64().unwrap() as u64;
 
     match next_server_message(&mut stand).await.msg {

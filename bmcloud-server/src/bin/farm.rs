@@ -113,8 +113,8 @@ async fn stand(i: usize, token: &str) -> Result<(), String> {
 
     let mut ticker = interval(Duration::from_secs(5));
     ticker.tick().await; // the first tick fires immediately
-    // The firmware of the last pushed job, collected from transfer chunks.
-    let mut job: Option<(u64, pb::Firmware)> = None;
+    // The last pushed job: (id, firmware, self-update flag), collected from transfer chunks.
+    let mut job: Option<(u64, pb::Firmware, bool)> = None;
     let mut receiving: Vec<u8> = Vec::new();
     let mut transfer_id: u32 = 0;
     // Open streams: stream_id → peripheral.
@@ -142,7 +142,7 @@ async fn stand(i: usize, token: &str) -> Result<(), String> {
                 };
                 match ServerMessage::decode(bytes.as_ref()).ok().and_then(|m| m.msg) {
                     Some(pb::server_message::Msg::Job(push)) => {
-                        job = push.firmware.map(|fw| (push.job_id, fw));
+                        job = push.firmware.map(|fw| (push.job_id, fw, push.self_update));
                     }
                     Some(pb::server_message::Msg::TransferBegin(t)) => {
                         receiving.clear(); // a new Begin always resets
@@ -163,9 +163,9 @@ async fn stand(i: usize, token: &str) -> Result<(), String> {
                     }
                     Some(pb::server_message::Msg::TransferEnd(e)) => {
                         if e.transfer_id == transfer_id
-                            && let Some((job_id, fw)) = job.take()
+                            && let Some((job_id, fw, is_self)) = job.take()
                         {
-                            flash(i, &mut socket, job_id, &fw, &receiving).await?;
+                            flash(i, &mut socket, job_id, &fw, &receiving, is_self).await?;
                         }
                     }
                     Some(pb::server_message::Msg::StreamOpen(open)) => {
@@ -214,16 +214,19 @@ async fn flash(
     job_id: u64,
     firmware: &pb::Firmware,
     bytes: &[u8],
+    is_self: bool,
 ) -> Result<(), String> {
     let verified =
         bytes.len() as u64 == firmware.size && Sha256::digest(bytes)[..] == firmware.sha256[..];
     let result = if verified {
         report(socket, job_id, pb::job_report::Status::JobFlashing, "").await?;
         sleep(Duration::from_secs(1)).await; // pretend to flash
+        let target = if is_self { "itself" } else { "the DUT" };
         println!(
-            "esp32-sim-{:02}: job {} flashed ({} bytes)",
+            "esp32-sim-{:02}: job {} flashed {} ({} bytes)",
             i + 1,
             job_id,
+            target,
             bytes.len()
         );
         (pb::job_report::Status::JobDone, String::new())

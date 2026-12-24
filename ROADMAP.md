@@ -122,6 +122,8 @@ Goal: the PC agent is replaced by hardware; the protocol stays the same.
 
 - [ ] Frankenbench: an ESP32-C5 devkit + a CAN module + a relay module
 - [ ] Stand firmware on the same WSS protocol (stage 1 unchanged)
+- [ ] Stand self-update: the same flash channel with `Job.self_update` (the server
+      pushes it already), the stand writes its own image
 - [ ] SWD: DUT flashing, RTT, register reading on a crash
 - [ ] Power and 24 V IO replace the pilot's uhubctl and Modbus IO
 - [ ] Ordering a custom board — **after** the API stabilizes on the

@@ -75,6 +75,8 @@ Who gets reworked and who doesn't:
     send queue — on both ends;
   - `sha256` + size travel with the job; the stand verifies both **before**
     it starts flashing;
+  - `self_update` rides the job too: `true` = a stand self-update — the stand's own
+    firmware rides the same transfer, no separate update path;
   - one generic transfer mechanism (`begin` / `chunk` / `end` + transfer id),
     reused later for artifact uploads in the opposite direction.
 - **Transition period:** the device leg is WSS-only — job push

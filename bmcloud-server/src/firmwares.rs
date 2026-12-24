@@ -26,6 +26,8 @@ const FLASH_REPORT_TIMEOUT_SECS: i64 = 10 * 60;
 #[derive(Debug, Deserialize)]
 pub struct FlashQuery {
     name: String,
+    #[serde(default)]
+    self_update: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -34,6 +36,7 @@ pub struct FlashResponse {
     firmware_id: i64,
     name: String,
     size: i64,
+    self_update: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -44,6 +47,7 @@ pub struct JobResponse {
     status: String,
     error: Option<String>,
     updated_at: i64,
+    self_update: bool,
 }
 
 pub async fn upload_firmware_and_create_job(
@@ -80,16 +84,22 @@ pub async fn upload_firmware_and_create_job(
     )?;
     let firmware_id = db.last_insert_rowid();
     tx.execute(
-        "INSERT INTO flash_jobs (device_id, firmware_id, status, created_at, updated_at)
-         VALUES (?1, ?2, 'pending', ?3, ?3)",
-        params![device_id, firmware_id, now],
+        "INSERT INTO flash_jobs (device_id, firmware_id, self_update, status, created_at, updated_at)
+         VALUES (?1, ?2, ?3, 'pending', ?4, ?4)",
+        params![device_id, firmware_id, query.self_update, now],
     )?;
     let job_id = db.last_insert_rowid();
     tx.commit()?;
 
     // Push the job + its firmware over the device channel; no socket or a
     // full queue just leaves it pending for the reconnect backlog.
-    let frame = encode(job_message(job_id, firmware_id, body.len() as i64, &body));
+    let frame = encode(job_message(
+        job_id,
+        firmware_id,
+        body.len() as i64,
+        &body,
+        query.self_update,
+    ));
     let _pushed = state.ws_send_job(device_id, frame, Arc::new(body.to_vec()));
 
     Ok((
@@ -99,15 +109,23 @@ pub async fn upload_firmware_and_create_job(
             firmware_id,
             name,
             size: body.len() as i64,
+            self_update: query.self_update,
         }),
     ))
 }
 
 /// A `Job` push envelope; sha256 is computed here, not stored (≤ 8 MB blobs, rare pushes).
-fn job_message(job_id: i64, firmware_id: i64, size: i64, data: &[u8]) -> ServerMessage {
+fn job_message(
+    job_id: i64,
+    firmware_id: i64,
+    size: i64,
+    data: &[u8],
+    self_update: bool,
+) -> ServerMessage {
     ServerMessage {
         msg: Some(pb::server_message::Msg::Job(pb::Job {
             job_id: job_id as u64,
+            self_update,
             firmware: Some(pb::Firmware {
                 firmware_id: firmware_id as u64,
                 size: size as u64,
@@ -121,7 +139,7 @@ fn job_message(job_id: i64, firmware_id: i64, size: i64, data: &[u8]) -> ServerM
 pub fn pending_job_pushes(state: &AppState, device_id: i64) -> rusqlite::Result<Vec<Outbound>> {
     let db = state.db.lock().unwrap();
     let mut stmt = db.prepare(
-        "SELECT j.id, f.id, f.size, f.data
+        "SELECT j.id, f.id, f.size, f.data, j.self_update
          FROM flash_jobs j
          JOIN firmwares f ON f.id = j.firmware_id
          WHERE j.device_id = ?1 AND j.status = 'pending'
@@ -129,7 +147,13 @@ pub fn pending_job_pushes(state: &AppState, device_id: i64) -> rusqlite::Result<
     )?;
     stmt.query_map(params![device_id], |row| {
         let data: Vec<u8> = row.get(3)?;
-        let frame = encode(job_message(row.get(0)?, row.get(1)?, row.get(2)?, &data));
+        let frame = encode(job_message(
+            row.get(0)?,
+            row.get(1)?,
+            row.get(2)?,
+            &data,
+            row.get(4)?,
+        ));
         Ok(Outbound::Job {
             frame,
             firmware: Arc::new(data),
@@ -202,7 +226,7 @@ pub async fn list_jobs(
     )?;
 
     let mut stmt = db.prepare(
-        "SELECT j.id, j.device_id, f.name, j.status, j.error, j.updated_at
+        "SELECT j.id, j.device_id, f.name, j.status, j.error, j.updated_at, j.self_update
               FROM flash_jobs j
               JOIN devices d ON d.id = j.device_id
               JOIN firmwares f ON f.id = j.firmware_id
@@ -212,19 +236,14 @@ pub async fn list_jobs(
 
     let jobs = stmt
         .query_map(params![user.id], |row| {
-            let job_id = row.get(0)?;
-            let device_id = row.get(1)?;
-            let fw_name = row.get(2)?;
-            let status = row.get(3)?;
-            let error = row.get(4)?;
-            let updated_at = row.get(5)?;
             Ok(JobResponse {
-                job_id,
-                device_id,
-                fw_name,
-                status,
-                error,
-                updated_at,
+                job_id: row.get(0)?,
+                device_id: row.get(1)?,
+                fw_name: row.get(2)?,
+                status: row.get(3)?,
+                error: row.get(4)?,
+                updated_at: row.get(5)?,
+                self_update: row.get(6)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -306,13 +325,14 @@ mod tests {
 
     // ---------------------------------------------------- the WSS push era
 
-    async fn upload(state: &AppState, body: &'static [u8]) -> FlashResponse {
+    async fn upload(state: &AppState, body: &'static [u8], self_update: bool) -> FlashResponse {
         let (_, resp) = upload_firmware_and_create_job(
             State(state.clone()),
             Path(1),
             owner(),
             Query(FlashQuery {
                 name: "app.bin".to_string(),
+                self_update,
             }),
             Bytes::from_static(body),
         )
@@ -331,7 +351,7 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<crate::state::Outbound>(1);
         state.ws_connect(1, unix_now(), tx);
 
-        let flash = upload(&state, &[1, 2, 3, 4]).await;
+        let flash = upload(&state, &[1, 2, 3, 4], false).await;
 
         use crate::state::Outbound;
         use axum::extract::ws::Message;
@@ -347,6 +367,7 @@ mod tests {
         match ServerMessage::decode(bytes.as_ref()).unwrap().msg {
             Some(pb::server_message::Msg::Job(job)) => {
                 assert_eq!(job.job_id, flash.job_id as u64);
+                assert!(!job.self_update); // a DUT flash by default
                 let fw = job.firmware.unwrap();
                 assert_eq!(fw.firmware_id, flash.firmware_id as u64);
                 assert_eq!(fw.size, 4);
@@ -357,6 +378,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn self_update_job_is_marked_on_the_wire_and_in_the_table() {
+        let state = AppState::new(db::init_memory().unwrap());
+        {
+            let conn = state.db.lock().unwrap();
+            user_and_device(&conn);
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<crate::state::Outbound>(1);
+        state.ws_connect(1, unix_now(), tx);
+
+        let flash = upload(&state, &[7], true).await;
+        assert!(flash.self_update);
+
+        use crate::state::Outbound;
+        use axum::extract::ws::Message;
+        use prost::Message as _;
+        let Outbound::Job { frame, .. } = rx.try_recv().unwrap() else {
+            panic!("expected a job push");
+        };
+        let Message::Binary(bytes) = frame else {
+            panic!("expected a binary frame");
+        };
+        match ServerMessage::decode(bytes.as_ref()).unwrap().msg {
+            Some(pb::server_message::Msg::Job(job)) => {
+                assert_eq!(job.job_id, flash.job_id as u64);
+                assert!(job.self_update); // the stand itself is the target
+            }
+            other => panic!("expected a job push, got {other:?}"),
+        }
+
+        {
+            let conn = state.db.lock().unwrap();
+            let self_flag: bool = conn
+                .query_row(
+                    "SELECT self_update FROM flash_jobs WHERE id = ?1",
+                    params![flash.job_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(self_flag);
+        }
+
+        let jobs = list_jobs(State(state), owner()).await.unwrap();
+        assert!(jobs.0[0].self_update);
+    }
+
+    #[tokio::test]
     async fn upload_without_a_socket_leaves_the_job_for_the_backlog() {
         let state = AppState::new(db::init_memory().unwrap());
         {
@@ -364,11 +431,37 @@ mod tests {
             user_and_device(&conn);
         }
 
-        let flash = upload(&state, &[9]).await; // no live socket — no push, no error
+        let flash = upload(&state, &[9], false).await; // no live socket — no push, no error
         assert_eq!(flash.size, 1);
 
         let backlog = pending_job_pushes(&state, 1).unwrap();
         assert_eq!(backlog.len(), 1); // it waits for the reconnect instead
+    }
+
+    #[tokio::test]
+    async fn the_self_flag_survives_the_reconnect_backlog() {
+        let state = AppState::new(db::init_memory().unwrap());
+        {
+            let conn = state.db.lock().unwrap();
+            user_and_device(&conn);
+        }
+
+        upload(&state, &[9], true).await; // queued while the stand is away
+
+        use crate::state::Outbound;
+        use axum::extract::ws::Message;
+        use prost::Message as _;
+        let Outbound::Job { frame, .. } = pending_job_pushes(&state, 1).unwrap().pop().unwrap()
+        else {
+            panic!("expected a job push");
+        };
+        let Message::Binary(bytes) = frame else {
+            panic!("expected a binary frame");
+        };
+        match ServerMessage::decode(bytes.as_ref()).unwrap().msg {
+            Some(pb::server_message::Msg::Job(job)) => assert!(job.self_update),
+            other => panic!("expected a job push, got {other:?}"),
+        }
     }
 
     #[test]

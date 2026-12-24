@@ -90,6 +90,9 @@
             <select id="flash-device"></select>
             <label class="file-btn">📁 Choose file<input type="file" id="firmware-file" class="visually-hidden"></label>
             <span id="firmware-file-name" class="file-name"></span>
+            <label class="self-flag" title="flash the stand itself instead of the DUT">
+                <input type="checkbox" id="flash-self">self-update
+            </label>
             <button id="flash-btn">Flash</button>
         </p>
         <p id="jobs-msg"></p>
@@ -99,6 +102,7 @@
                     <th>id</th>
                     <th>device</th>
                     <th>firmware</th>
+                    <th>target</th>
                     <th>status</th>
                     <th>error</th>
                     <th></th>

@@ -84,6 +84,7 @@ fn create_schema(conn: &Connection) -> rusqlite::Result<()> {
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             device_id INTEGER NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
             firmware_id INTEGER NOT NULL REFERENCES firmwares(id) ON DELETE CASCADE,
+            self_update INTEGER NOT NULL DEFAULT 0,
             status TEXT NOT NULL CHECK (status IN ('pending','flashing','done','failed')),
             error TEXT,
             created_at INTEGER NOT NULL,
