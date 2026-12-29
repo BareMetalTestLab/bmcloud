@@ -432,3 +432,20 @@ pre {
 #api-panel pre.flow {
     margin-top: 0.75rem;
 }
+/* License notice — the page footer */
+.license {
+    margin-top: 3rem;
+    padding-top: 1rem;
+    border-top: 1px solid var(--border);
+    color: var(--muted);
+    font-size: 0.8rem;
+    line-height: 1.5;
+}
+
+.license p {
+    margin: 0.2rem 0;
+}
+
+.license a {
+    color: inherit;
+}

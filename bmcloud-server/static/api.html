@@ -274,6 +274,15 @@ device   → WS  transfer_ack { received_bytes }    cumulative; window = 16 chun
 device   → WS  job_report { FLASHING }            pending → flashing (after sha256 verified; re-send refreshes the watchdog)
 device   → WS  job_report { DONE | FAILED }       flashing → done | failed</pre>
     </section>
+
+    <footer class="license">
+        <p>bmcloud is open-source software under the
+            <a href="https://github.com/BareMetalTestLab/bmcloud/blob/main/LICENSE">MIT License</a>.
+            The software is provided “as is”, without warranty of any kind. The authors are not
+            liable for any damage or data loss — flashing and powering real hardware is done
+            at your own risk.</p>
+        <p>© 2026 PaulFirs · <a href="https://github.com/BareMetalTestLab/bmcloud">source</a></p>
+    </footer>
 </body>
 
 </html>
