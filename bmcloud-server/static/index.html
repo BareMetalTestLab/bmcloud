@@ -26,90 +26,96 @@
         <p id="auth-msg"></p>
     </section>
 
-    <section id="panel" hidden>
-        <h2>Account and devices</h2>
-        <p>
-            <button id="api-token-btn">Generate API token</button>
-        </p>
-        <div id="api-token-box" hidden>
-            <p>Personal API token - shown only once, copy it now. Generating a new one replaces the old.</p>
-            <p class="token-row">
-                <code id="api-token-value"></code>
-                <button id="copy-api-token-btn">Copy</button>
-                <span id="copy-api-msg"></span>
-            </p>
-        </div>
-        <p>
-            <input id="new-device-name" placeholder="new device name" size="30">
-            <button id="add-device-btn">Add device</button>
-        </p>
-        <div id="new-token" hidden>
-            <p>Token for <b id="new-token-name"></b> - shown only once, copy it now:</p>
-            <p class="token-row">
-                <code id="new-token-value"></code>
-                <button id="copy-token-btn">Copy</button>
-                <span id="copy-msg"></span>
-            </p>
-        </div>
+    <section id="app-window" hidden>
+        <nav class="win-tabs" id="win-tabs">
+            <button type="button" data-win="account">Account</button>
+            <button type="button" data-win="devices">Devices</button>
+            <button type="button" data-win="jobs">Jobs</button>
+        </nav>
         <p id="msg" hidden></p>
-    </section>
 
-    <section id="monitoring-panel" hidden>
-        <h2>Monitoring</h2>
-        <p id="mon-summary" class="mon-summary"></p>
-        <table id="mon-table">
-            <thead>
-                <tr>
-                    <th>device</th>
-                    <th>state</th>
-                    <th>last seen</th>
-                    <th>peripherals</th>
-                    <th>last job</th>
-                    <th></th>
-                </tr>
-            </thead>
-            <tbody id="mon-body"></tbody>
-        </table>
-    </section>
+        <div id="win-account" class="win-view" hidden>
+            <p>
+                <button id="api-token-btn">Generate API token</button>
+            </p>
+            <div id="api-token-box" hidden>
+                <p>Personal API token - shown only once, copy it now. Generating a new one replaces the old.</p>
+                <p class="token-row">
+                    <code id="api-token-value"></code>
+                    <button id="copy-api-token-btn">Copy</button>
+                    <span id="copy-api-msg"></span>
+                </p>
+            </div>
 
-    <section id="stream-panel" hidden>
-        <h2>Terminal</h2>
-        <p id="stream-title" class="mon-summary"></p>
-        <pre id="stream-out"></pre>
-        <p class="stream-controls">
-            <input id="stream-input" placeholder="send a line to the device">
-            <button id="stream-send-btn">Send</button>
-            <button id="stream-close-btn">Close</button>
-        </p>
-        <p id="stream-msg" class="mon-summary"></p>
-    </section>
+            <h2>About</h2>
+            <p>bmcloud is an open-source cloud for bare-metal device testing: this server with
+                its built-in web UI, and hardware test stands that connect out to it over one
+                WSS channel — flashing, peripheral streams and logs.</p>
+            <p>
+                <a href="https://github.com/BareMetalTestLab/bmcloud">source</a> ·
+                <a href="https://github.com/BareMetalTestLab/bmcloud/blob/main/LICENSE">MIT License</a>
+            </p>
 
-    <section id="jobs-panel" hidden>
-        <h2>Jobs</h2>
-        <p>
-            <select id="flash-device"></select>
-            <label class="file-btn">📁 Choose file<input type="file" id="firmware-file" class="visually-hidden"></label>
-            <span id="firmware-file-name" class="file-name"></span>
-            <label class="self-flag" title="flash the stand itself instead of the DUT">
-                <input type="checkbox" id="flash-self">self-update
-            </label>
-            <button id="flash-btn">Flash</button>
-        </p>
-        <p id="jobs-msg"></p>
-        <table id="jobs" hidden>
-            <thead>
-                <tr>
-                    <th>id</th>
-                    <th>device</th>
-                    <th>firmware</th>
-                    <th>target</th>
-                    <th>status</th>
-                    <th>error</th>
-                    <th></th>
-                </tr>
-            </thead>
-            <tbody id="jobs-body"></tbody>
-        </table>
+            <h2>Usage statistics</h2>
+            <p class="muted">Coming soon.</p>
+        </div>
+
+        <div id="win-devices" class="win-view" hidden>
+            <p>
+                <input id="new-device-name" placeholder="new device name" size="30">
+                <button id="add-device-btn">Add device</button>
+            </p>
+            <div id="new-token" hidden>
+                <p>Token for <b id="new-token-name"></b> - shown only once, copy it now:</p>
+                <p class="token-row">
+                    <code id="new-token-value"></code>
+                    <button id="copy-token-btn">Copy</button>
+                    <span id="copy-msg"></span>
+                </p>
+            </div>
+            <p id="devices-msg" class="mon-summary"></p>
+            <table id="devices-table">
+                <thead>
+                    <tr>
+                        <th>device</th>
+                        <th>state</th>
+                        <th>peripherals</th>
+                        <th>last seen</th>
+                        <th>last job</th>
+                        <th></th>
+                    </tr>
+                </thead>
+                <tbody id="devices-body"></tbody>
+            </table>
+        </div>
+
+        <div id="win-jobs" class="win-view" hidden>
+            <p class="job-device-row">
+                <select id="job-device"></select>
+            </p>
+            <p id="device-info" class="mon-summary"></p>
+            <p class="window-actions">
+                <label class="file-btn" title="flash the DUT - the job starts on file pick">📁 Flash the DUT<input type="file" id="dut-file" class="visually-hidden"></label>
+                <label class="file-btn" title="flash the stand itself - the job starts on file pick">⇧ Update the stand<input type="file" id="stand-file" class="visually-hidden"></label>
+                <span id="jobs-msg" class="file-name"></span>
+            </p>
+
+            <div id="terminals"></div>
+
+            <table id="device-jobs" hidden>
+                <thead>
+                    <tr>
+                        <th>id</th>
+                        <th>firmware</th>
+                        <th>target</th>
+                        <th>status</th>
+                        <th>error</th>
+                        <th></th>
+                    </tr>
+                </thead>
+                <tbody id="device-jobs-body"></tbody>
+            </table>
+        </div>
     </section>
 
     <footer class="license">
