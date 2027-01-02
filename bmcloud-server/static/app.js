@@ -206,7 +206,7 @@ async function createDevice() {
     addDeviceBtn.disabled = true;
     try {
         const resp = await api('/devices', 'POST', { name });
-        if (resp.status === 201) {
+        if (resp.status === 200 || resp.status === 201) { // 200 = same name existed, token rotated
             const body = await resp.json(); // { device, token } - the token is never shown again
             setMsg('');
             newDeviceInput.value = '';

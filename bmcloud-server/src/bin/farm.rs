@@ -63,7 +63,10 @@ async fn main() {
             .send()
             .await
             .unwrap();
-        assert_eq!(resp.status(), 201, "create device {i} failed");
+        assert!(
+            resp.status() == 200 || resp.status() == 201,
+            "create device {i} failed"
+        );
         let body: serde_json::Value = resp.json().await.unwrap();
         tokens.push(body["token"].as_str().unwrap().to_string());
     }
@@ -186,7 +189,6 @@ async fn stand(i: usize, token: &str) -> Result<(), String> {
                         if let Some(pb::stream_data::Payload::Data(bytes)) = &data.payload
                             && streams.contains_key(&data.stream_id)
                         {
-                            // Echo back: the round trip shows up in the REST read.
                             println!(
                                 "esp32-sim-{:02}: stream {} ← {} bytes: {:?}",
                                 i + 1,
@@ -194,8 +196,13 @@ async fn stand(i: usize, token: &str) -> Result<(), String> {
                                 bytes.len(),
                                 String::from_utf8_lossy(bytes)
                             );
-                            let echo = stream_data(data.stream_id, bytes.clone());
-                            send(&mut socket, echo).await?;
+                            // Answer the version query, echo everything else.
+                            let reply: Vec<u8> = if String::from_utf8_lossy(bytes).trim() == "version" {
+                                format!("version=sim-{}\n", i + 1).into_bytes()
+                            } else {
+                                bytes.clone()
+                            };
+                            send(&mut socket, stream_data(data.stream_id, reply)).await?;
                         }
                     }
                     Some(pb::server_message::Msg::Error(e)) => {

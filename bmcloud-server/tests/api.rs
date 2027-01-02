@@ -172,6 +172,30 @@ async fn root_returns_dashboard_html() {
 }
 
 #[tokio::test]
+async fn bmc_client_lib_is_served() {
+    let base = spawn_app().await;
+
+    let response = reqwest::Client::new()
+        .get(format!("{base}/bmc.sh"))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        response
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .starts_with("text/x-shellscript")
+    );
+    let body = response.text().await.unwrap();
+    assert!(body.contains("bmc_flash"));
+    assert!(body.contains("bmc_expect"));
+}
+
+#[tokio::test]
 async fn unknown_path_returns_404() {
     let base = spawn_app().await;
 

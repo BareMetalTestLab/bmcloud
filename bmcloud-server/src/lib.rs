@@ -18,6 +18,8 @@ pub mod pb {
 use axum::{
     Router,
     extract::DefaultBodyLimit,
+    http::header,
+    response::IntoResponse,
     routing::{delete, get, post},
 };
 
@@ -33,6 +35,16 @@ use users::{api_token_create, login, logout, me, register};
 
 use state::AppState;
 use tower_http::services::ServeDir;
+
+/// The bmc verb library, served from the cloud itself so a user's CI needs
+/// no bmcloud checkout: `curl -fsSL $BMCLOUD_URL/bmc.sh` and source it.
+/// Embedded at compile time — the client always matches this server's API.
+async fn bmc_lib() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/x-shellscript; charset=utf-8")],
+        include_str!("../../bmc/lib.sh"),
+    )
+}
 
 pub fn router(state: AppState) -> Router {
     Router::new()
@@ -52,6 +64,7 @@ pub fn router(state: AppState) -> Router {
         .route("/streams/{id}", delete(stream_close))
         .route("/streams/{id}/data", get(stream_read).post(stream_write))
         .route("/streams/{id}/ws", get(stream_ws_connect))
+        .route("/bmc.sh", get(bmc_lib))
         .fallback_service(ServeDir::new(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/static"

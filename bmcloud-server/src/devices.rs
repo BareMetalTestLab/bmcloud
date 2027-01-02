@@ -97,6 +97,38 @@ pub async fn device_create(
     let db = state.db.lock().unwrap();
     let now = unix_now();
 
+    // Same name = same stand: rotate the token instead of duplicating the row
+    // (a re-registered stand must not fork its history).
+    let existing = match db.query_row(
+        "SELECT id FROM devices WHERE user_id = ?1 AND name = ?2",
+        params![user.id, &name],
+        |row| row.get::<_, i64>(0),
+    ) {
+        Ok(id) => Some(id),
+        Err(rusqlite::Error::QueryReturnedNoRows) => None,
+        Err(e) => return Err(e.into()),
+    };
+    if let Some(id) = existing {
+        db.execute(
+            "UPDATE devices SET token = ?1 WHERE id = ?2",
+            params![token, id],
+        )?;
+        return Ok((
+            StatusCode::OK,
+            Json(CreateDeviceResponse {
+                device: DeviceResponse {
+                    id,
+                    name,
+                    state: liveness(state.ws_connected_since(id)),
+                    peripherals: Vec::new(),
+                    ws_connected_since: state.ws_connected_since(id),
+                    last_seen: state.ws_last_seen(id),
+                },
+                token,
+            }),
+        ));
+    }
+
     db.execute(
         "INSERT INTO devices (user_id, name, token, created_at) VALUES (?1, ?2, ?3, ?4)",
         params![user.id, name, token, now],
@@ -300,5 +332,61 @@ mod tests {
         assert_eq!(devices.0[0].state, "offline");
         assert_eq!(devices.0[0].ws_connected_since, None);
         assert!(devices.0[0].last_seen.is_some()); // when it was last online
+    }
+
+    // A re-registered stand keeps its row: same name rotates the token.
+    #[tokio::test]
+    async fn create_with_same_name_rekeys_instead_of_duplicating() {
+        let state = state_with_device();
+
+        let first = device_create(
+            State(state.clone()),
+            auth_user(),
+            Json(CreateDeviceRequest {
+                name: "dev".to_string(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.0, StatusCode::OK);
+        assert_eq!(first.1.device.id, 1);
+        assert_ne!(first.1.token, "tok");
+
+        let devices = device_list(State(state.clone()), auth_user())
+            .await
+            .unwrap();
+        assert_eq!(devices.0.len(), 1);
+
+        let second = device_create(
+            State(state.clone()),
+            auth_user(),
+            Json(CreateDeviceRequest {
+                name: "dev".to_string(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(second.1.device.id, 1);
+        assert_ne!(second.1.token, first.1.token);
+    }
+
+    #[tokio::test]
+    async fn create_inserts_a_new_row_for_a_new_name() {
+        let state = state_with_device();
+
+        let made = device_create(
+            State(state.clone()),
+            auth_user(),
+            Json(CreateDeviceRequest {
+                name: "other".to_string(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(made.0, StatusCode::CREATED);
+        assert_eq!(made.1.device.id, 2);
+
+        let devices = device_list(State(state), auth_user()).await.unwrap();
+        assert_eq!(devices.0.len(), 2);
     }
 }

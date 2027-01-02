@@ -70,7 +70,7 @@
           --exclude=bmcloud-server/target
           --exclude=bmcloud-server/bmcloud.db
           --exclude=bmcloud-proto/.git
-          -C {{ playbook_dir }}/.. bmcloud-server bmcloud-proto
+          -C {{ playbook_dir }}/.. bmcloud-server bmcloud-proto bmc
       delegate_to: localhost
       changed_when: false
 

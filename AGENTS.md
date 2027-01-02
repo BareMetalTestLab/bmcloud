@@ -21,6 +21,7 @@ protocols or the CI-facing API — read them first.
 | `bmcloud-server/src/bin/farm.rs` | WS stand simulator for manual checks: capabilities, pings, flash jobs |
 | `bmcloud-server/static/` | web UI (served by the server) |
 | `bmcloud-server/tests/` | integration tests |
+| `bmc/` | the `bmc.sh` client: `lib.sh` (the verb library — flash, open/expect/send, auth and polling live here; the server embeds it and serves it to user CI at `GET /bmc.sh`), `example.sh` (the user-facing example with local and CI instructions), `farm.sh` (every verb tested against the farm simulator, runs in the deploy workflow's test job). Real-hardware tests live in the stand's own repo, not here |
 | `ansible/` | deployment; `inventory.ini` is local-only on purpose |
 | `bmcloud-proto/` | the protobuf contract for the device channel (`proto/bmcloud/device.proto` — envelopes, jobs, transfers; `proto/bmcloud/streams.proto` — peripheral IO) + nanopb limits; `bmcloud-server/build.rs` regenerates the Rust types on every build (protox, no system protoc needed) |
 
