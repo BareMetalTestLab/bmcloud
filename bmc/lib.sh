@@ -150,7 +150,7 @@ bmc_stream_open() { # bmc_stream_open PERIPH [BAUD] → echoes the stream id
         '' | *[!0-9]*) _bmc_die "stream open on '$periph' failed" ;;
     esac
     : >"$BMC_WORK/stream-$sid.log"
-    printf '0' >"$BMC_WORK/cursor-$sid"
+    printf -- '-1' >"$BMC_WORK/cursor-$sid" # seq starts at 0: -1 reads the first chunk too
     echo "$sid" >>"$BMC_WORK/open-streams"
     _bmc_say "stream $sid on $periph"
     echo "$sid"
