@@ -85,7 +85,8 @@ Goal: existing tests work with the stand without rewriting (level 2,
 ARCHITECTURE.md, "How CI works with the stand").
 
 - [x] bmc test client served from the cloud itself (`GET /bmc.sh`):
-      flash/open/expect/send verbs for user CI, one `curl` line, no checkout
+      flash and stream open/expect/send verbs for user CI, one `curl` line,
+      no checkout
 - [ ] The `bmcloud` CLI (Rust, same workspace): `lease`, `flash`, `power`,
       `forward`, `wait` — the grown-up successor of `/bmc.sh`, same verbs
 - [ ] `forward`: `--uart` (socket://), `--can` (socketcand), `--tcp` (a tunnel

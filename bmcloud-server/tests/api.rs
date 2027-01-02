@@ -192,7 +192,8 @@ async fn bmc_client_lib_is_served() {
     );
     let body = response.text().await.unwrap();
     assert!(body.contains("bmc_flash"));
-    assert!(body.contains("bmc_expect"));
+    assert!(body.contains("bmc_stream_open"));
+    assert!(body.contains("bmc_stream_expect"));
 }
 
 #[tokio::test]

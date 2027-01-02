@@ -21,11 +21,11 @@ bmc_socket_epoch >/dev/null
 head -c 8192 /dev/urandom >"$BMC_WORK/fw.bin"
 bmc_flash "$BMC_WORK/fw.bin"
 
-bmc_open uart0 115200
-bmc_expect 'tick' 15
-bmc_send 'ping'
-bmc_expect 'ping' 10
-bmc_expect_re 'uart0:' 5
-bmc_close
+s=$(bmc_stream_open uart0 115200)
+bmc_stream_expect "$s" 'tick' 15
+bmc_stream_send "$s" 'ping'
+bmc_stream_expect "$s" 'ping' 10
+bmc_stream_expect_re "$s" 'uart0:' 5
+bmc_stream_close "$s"
 
 echo 'farm verbs passed'

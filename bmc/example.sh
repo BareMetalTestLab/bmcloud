@@ -20,13 +20,13 @@
 set -euo pipefail
 . "$(dirname "$0")"/lib.sh
 
-bmc_use_device
+bmc_use_device "${DEVICE_NAME:?set DEVICE_NAME}"
 bmc_flash app.bin
 
-bmc_open uart0 115200
-bmc_expect 'tick' 10
-bmc_send 'version'
-bmc_expect_re 'version=\S+' 5
-bmc_close
+s=$(bmc_stream_open uart0 115200)
+bmc_stream_expect "$s" 'tick' 10
+bmc_stream_send "$s" 'version'
+bmc_stream_expect_re "$s" 'version=\S+' 5
+bmc_stream_close "$s"
 
 echo 'example passed'

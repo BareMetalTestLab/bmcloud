@@ -1,22 +1,27 @@
 # BM test library: all the machinery lives here so the tests stay linear.
 # A test sources this file and calls the bmc_* verbs:
 #
-#   bmc_use_device                    resolve DEVICE_NAME → id
+#   bmc_use_device NAME               resolve a device name → id
 #   bmc_wait_online [timeout]         wait for the stand socket
 #   bmc_flash FILE [self]             upload + wait for the job to finish
 #   bmc_socket_epoch                  current ws_connected_since (0 offline)
 #   bmc_wait_reboot EPOCH [timeout]   a newer socket: the stand rebooted
-#   bmc_open PERIPH [BAUD]            open a peripheral stream
-#   bmc_expect PATTERN [timeout]      wait until PATTERN appears in the stream
-#   bmc_send TEXT                     write a line toward the DUT
-#   bmc_close                         close the stream
+#   bmc_stream_open PERIPH [BAUD]     open a stream → echoes its id
+#   bmc_stream_expect ID PAT [secs]   wait until PAT appears in the stream
+#   bmc_stream_expect_re ID RE [secs] the same, an extended regex
+#   bmc_stream_send ID TEXT           write a line toward the DUT
+#   bmc_stream_close ID               close the stream
 #
-# Env: BMCLOUD_URL, BMCLOUD_API_TOKEN (required), DEVICE_NAME,
-#      JOB_TIMEOUT_SECS. Requires curl and jq.
-# The open stream is closed and the scratch dir removed on exit.
+# Env: BMCLOUD_URL, BMCLOUD_API_TOKEN (required), JOB_TIMEOUT_SECS.
+# Requires curl (7.76+, for --fail-with-body) and jq. Open streams are
+# closed and the scratch dir removed on exit. Progress goes to stderr,
+# so verb output stays capturable.
+#
+# Contracts: the verbs are the user-facing API of the cloud — they change
+# additively only, a served library must not break a running CI. Streams
+# are text-oriented: expect matches decoded bytes, NUL bytes are dropped.
 
 BMCLOUD_URL="${BMCLOUD_URL:-https://bmcloud.ru}"
-DEVICE_NAME="${DEVICE_NAME:-bmcloud-ci-esp32-c5}"
 JOB_TIMEOUT_SECS="${JOB_TIMEOUT_SECS:-300}"
 
 : "${BMCLOUD_API_TOKEN:?set BMCLOUD_API_TOKEN (a cloud API token)}"
@@ -25,21 +30,23 @@ command -v jq >/dev/null || { echo 'FAIL: jq is required' >&2; exit 1; }
 
 BMC_WORK="$(mktemp -d)"
 BMC_DEVICE_ID=
-BMC_STREAM=
-BMC_CURSOR=0
-BMC_LOG="$BMC_WORK/stream.log"
+: >"$BMC_WORK/open-streams"
 
-_bmc_say() { printf '\n== %s\n' "$*"; }
+_bmc_say() { printf '\n== %s\n' "$*" >&2; }
 _bmc_die() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 
 bmc_api() { # bmc_api METHOD PATH [BODY] [CONTENT_TYPE] — BODY: inline string or @file
-    local method=$1 path=$2 data=${3:-} ct=${4:-application/json}
+    local method=$1 path=$2 data=${3:-} ct=${4:-application/json} out rc=
+    local args=(-sS --fail-with-body -X "$method" -H "Authorization: Bearer $BMCLOUD_API_TOKEN")
     if [ -n "$data" ]; then
-        curl -fsS -X "$method" --data-binary "$data" \
-            -H "Authorization: Bearer $BMCLOUD_API_TOKEN" -H "Content-Type: $ct" "$BMCLOUD_URL$path"
-    else
-        curl -fsS -X "$method" -H "Authorization: Bearer $BMCLOUD_API_TOKEN" "$BMCLOUD_URL$path"
+        args+=(--data-binary "$data" -H "Content-Type: $ct")
     fi
+    out=$(curl "${args[@]}" "$BMCLOUD_URL$path") || rc=$?
+    if [ -n "$rc" ]; then
+        if [ -n "$out" ]; then printf '%s\n' "$out" >&2; fi # the server's error body
+        return 1
+    fi
+    printf '%s' "$out"
 }
 
 bmc_hex2str() { # bmc_hex2str HEX — decode to stdout
@@ -52,8 +59,9 @@ bmc_hex2str() { # bmc_hex2str HEX — decode to stdout
 
 # ------------------------------------------------------------------ device
 
-bmc_use_device() { # bmc_use_device [NAME]
-    local name=${1:-$DEVICE_NAME}
+bmc_use_device() { # bmc_use_device NAME
+    local name=${1:-}
+    [ -n "$name" ] || _bmc_die "usage: bmc_use_device NAME"
     local ids
     ids=$(
         bmc_api GET /devices | jq -r --arg n "$name" '[.[] | select(.name == $n) | .id] | join(" ")'
@@ -120,33 +128,54 @@ bmc_flash() { # bmc_flash FILE [self] — upload + wait for done, die on failure
 }
 
 # ----------------------------------------------------------------- stream
+# Several streams may be open at once; each verb takes the id echoed by
+# bmc_stream_open. State is files under BMC_WORK: a capture-safe store
+# ($(...) runs the open in a subshell, variable state would not survive it).
 
-bmc_open() { # bmc_open PERIPH [BAUD]
-    local periph=$1 baud=${2:-}
+_bmc_stream_known() { # _bmc_stream_known ID — die unless opened here
+    case $1 in
+        '' | *[!0-9]*) _bmc_die "stream id expected, got '$1'" ;;
+    esac
+    [ -f "$BMC_WORK/stream-$1.log" ] || _bmc_die "unknown stream '$1': open it with bmc_stream_open first"
+}
+
+bmc_stream_open() { # bmc_stream_open PERIPH [BAUD] → echoes the stream id
+    local periph=${1:-} baud=${2:-}
+    [ -n "$periph" ] || _bmc_die "usage: bmc_stream_open PERIPH [BAUD]"
     [ -n "$BMC_DEVICE_ID" ] || _bmc_die "no device: call bmc_use_device first"
-    local body
+    local body sid
     body=$(jq -n --arg p "$periph" --argjson b "${baud:-null}" '{ periph: $p, baud: $b }')
-    BMC_STREAM=$(bmc_api POST "/devices/$BMC_DEVICE_ID/streams" "$body" | jq -r .stream_id)
-    BMC_CURSOR=0
-    : >"$BMC_LOG"
-    _bmc_say "stream $BMC_STREAM on $periph"
+    sid=$(bmc_api POST "/devices/$BMC_DEVICE_ID/streams" "$body" | jq -r .stream_id)
+    case $sid in
+        '' | *[!0-9]*) _bmc_die "stream open on '$periph' failed" ;;
+    esac
+    : >"$BMC_WORK/stream-$sid.log"
+    printf '0' >"$BMC_WORK/cursor-$sid"
+    echo "$sid" >>"$BMC_WORK/open-streams"
+    _bmc_say "stream $sid on $periph"
+    echo "$sid"
 }
 
-bmc_expect() { # bmc_expect PATTERN [TIMEOUT_SECS=10] — literal match in the stream
-    local pat=$1 timeout=${2:-10} waited=0 resp
-    [ -n "$BMC_STREAM" ] || _bmc_die "no open stream: call bmc_open first"
+_bmc_stream_wait() { # _bmc_stream_wait ID PAT TIMEOUT_SECS MODE(F|E)
+    local sid=$1 pat=$2 timeout=$3 mode=$4 waited=0 resp
+    _bmc_stream_known "$sid"
+    local cur="$BMC_WORK/cursor-$sid" log="$BMC_WORK/stream-$sid.log"
     while :; do
-        resp=$(bmc_api GET "/streams/$BMC_STREAM/data?cursor=$BMC_CURSOR") || _bmc_die "stream read failed"
-        BMC_CURSOR=$(jq -r .cursor <<<"$resp")
+        resp=$(bmc_api GET "/streams/$sid/data?cursor=$(cat "$cur")") || _bmc_die "stream read failed"
+        jq -r .cursor <<<"$resp" >"$cur"
         while IFS= read -r hex; do
-            [ -n "$hex" ] && bmc_hex2str "$hex" >>"$BMC_LOG"
+            if [ -n "$hex" ]; then bmc_hex2str "$hex" >>"$log"; fi
         done < <(jq -r '.chunks[].data' <<<"$resp")
-        if grep -qF -- "$pat" "$BMC_LOG"; then
+        if grep -q"$mode" -- "$pat" "$log"; then
             return 0
         fi
         if [ "$waited" -ge "$timeout" ]; then
-            printf 'FAIL: expected %q within %ss; last bytes:\n' "$pat" "$timeout" >&2
-            tail -c 400 "$BMC_LOG" >&2
+            if [ "$mode" = F ]; then
+                printf 'FAIL: expected %q within %ss; last bytes:\n' "$pat" "$timeout" >&2
+            else
+                printf 'FAIL: expected /%s/ within %ss; last bytes:\n' "$pat" "$timeout" >&2
+            fi
+            tail -c 400 "$log" >&2
             exit 1
         fi
         sleep 1
@@ -154,38 +183,37 @@ bmc_expect() { # bmc_expect PATTERN [TIMEOUT_SECS=10] — literal match in the s
     done
 }
 
-bmc_send() { # bmc_send TEXT — a line toward the DUT
-    [ -n "$BMC_STREAM" ] || _bmc_die "no open stream: call bmc_open first"
-    bmc_api POST "/streams/$BMC_STREAM/data" "$1"$'\n' application/octet-stream >/dev/null
+bmc_stream_expect() { # bmc_stream_expect STREAM_ID PATTERN [TIMEOUT_SECS=10]
+    [ $# -ge 2 ] || _bmc_die "usage: bmc_stream_expect STREAM_ID PATTERN [TIMEOUT_SECS]"
+    _bmc_stream_wait "$1" "$2" "${3:-10}" F
 }
 
-bmc_expect_re() { # bmc_expect_re REGEX [TIMEOUT_SECS=10] — ERE match in the stream
-    local pat=$1 timeout=${2:-10} waited=0 resp
-    [ -n "$BMC_STREAM" ] || _bmc_die "no open stream: call bmc_open first"
-    while :; do
-        resp=$(bmc_api GET "/streams/$BMC_STREAM/data?cursor=$BMC_CURSOR") || _bmc_die "stream read failed"
-        BMC_CURSOR=$(jq -r .cursor <<<"$resp")
-        while IFS= read -r hex; do
-            [ -n "$hex" ] && bmc_hex2str "$hex" >>"$BMC_LOG"
-        done < <(jq -r '.chunks[].data' <<<"$resp")
-        if grep -qE -- "$pat" "$BMC_LOG"; then
-            return 0
-        fi
-        if [ "$waited" -ge "$timeout" ]; then
-            printf 'FAIL: expected /%s/ within %ss; last bytes:\n' "$pat" "$timeout" >&2
-            tail -c 400 "$BMC_LOG" >&2
-            exit 1
-        fi
-        sleep 1
-        waited=$((waited + 1))
-    done
+bmc_stream_expect_re() { # bmc_stream_expect_re STREAM_ID REGEX [TIMEOUT_SECS=10]
+    [ $# -ge 2 ] || _bmc_die "usage: bmc_stream_expect_re STREAM_ID REGEX [TIMEOUT_SECS]"
+    _bmc_stream_wait "$1" "$2" "${3:-10}" E
 }
 
-bmc_close() {
-    if [ -n "$BMC_STREAM" ]; then
-        bmc_api DELETE "/streams/$BMC_STREAM" >/dev/null || true
-        BMC_STREAM=
-    fi
+bmc_stream_send() { # bmc_stream_send STREAM_ID TEXT — a line toward the DUT
+    [ $# -ge 2 ] || _bmc_die "usage: bmc_stream_send STREAM_ID TEXT"
+    _bmc_stream_known "$1"
+    bmc_api POST "/streams/$1/data" "$2"$'\n' application/octet-stream >/dev/null
 }
 
-trap 'bmc_close; rm -rf "$BMC_WORK"' EXIT
+bmc_stream_close() { # bmc_stream_close STREAM_ID
+    local sid=${1:-}
+    _bmc_stream_known "$sid"
+    bmc_api DELETE "/streams/$sid" >/dev/null || true
+    rm -f "$BMC_WORK/stream-$sid.log" "$BMC_WORK/cursor-$sid"
+    grep -vxF "$sid" "$BMC_WORK/open-streams" >"$BMC_WORK/open-streams.tmp" || true
+    mv "$BMC_WORK/open-streams.tmp" "$BMC_WORK/open-streams"
+}
+
+_bmc_stream_close_all() {
+    local s
+    while IFS= read -r s; do
+        if [ -n "$s" ]; then bmc_api DELETE "/streams/$s" >/dev/null 2>&1 || true; fi
+    done <"$BMC_WORK/open-streams"
+    : >"$BMC_WORK/open-streams"
+}
+
+trap '_bmc_stream_close_all; rm -rf "$BMC_WORK"' EXIT
